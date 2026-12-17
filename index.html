@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>Orchard • Compute fleet</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/docs.css" />
+    <script defer src="/docs.js"></script>
+    <script defer src="/ui.js"></script>
+  </head>
+  <body>
+    <svg width="0" height="0" class="symbols" aria-hidden="true">
+      <symbol id="mark" viewBox="0 0 32 32">
+        <path
+          fill="currentColor"
+          d="M15 30v-7C6 23 2 18 2 11c8 0 12 4 13 10h2c1-6 5-10 13-10 0 7-4 12-13 12v7zM16 15Q6 8 16 0q10 8 0 15Z"
+        />
+        <circle cx="6" cy="5" r="3" fill="#f27745" />
+        <circle cx="26" cy="5" r="3" fill="#f27745" />
+      </symbol>
+    </svg>
+    <div id="welcome">
+      <form id="login">
+        <div class="scenery"></div>
+        <div class="intro">
+          <div class="brand">
+            <svg aria-hidden="true"><use href="#mark" /></svg>Orchard
+          </div>
+          <h1>Connect to your fleet</h1>
+          <p>Use your access key to open the Orchard dashboard.</p>
+          <label
+            >Access key<input
+              type="password"
+              required
+              placeholder="Enter your key"
+              id="secret"
+              autocomplete="current-password"
+          /></label>
+          <label class="check">
+            <input id="remember" type="checkbox" checked />
+            Remember this browser
+          </label>
+          <small id="rememberHint">Saves the access key here until you sign out. Use only on a trusted device.</small>
+          <button class="primary">
+            Connect <span aria-hidden="true">→</span>
+          </button>
+          <div role="alert" id="loginError"></div>
+          <a class="docsEntry" href="/docs" target="_blank" rel="noopener"
+            >Setup and documentation ↗</a
+          >
+        </div>
+      </form>
+    </div>
+    <div id="panel" hidden>
+      <header>
+        <div class="wrap row">
+          <div class="brand">
+            <svg aria-hidden="true"><use href="#mark" /></svg>Orchard
+            <a class="version" id="coordinatorVersion" hidden href="https://github.com/seezatnap/orchard/releases/latest" target="_blank" rel="noopener noreferrer"></a>
+          </div>
+          <nav>
+            <button id="overview">Fleet</button
+            ><button id="history">Jobs</button
+            ><button id="storageTab" hidden>Files</button
+            ><button id="docsTab">Docs</button
+            ><button id="access">Access keys</button>
+          </nav>
+          <span id="health" role="status">Connecting</span>
+          <button id="logout">Sign out</button>
+        </div>
+      </header>
+      <main class="wrap">
+        <div role="alert" id="error"></div>
+        <section id="documentation" hidden aria-label="Documentation"></section>
+        <section id="library" hidden>
+          <div class="row section">
+            <h1>Files</h1>
+            <div class="controls row">
+              <input
+                type="search"
+                placeholder="Find files or jobs…"
+                aria-label="Search files"
+                id="findFile"
+              /><select id="fileFilter" aria-label="Filter files">
+                <option>All files</option>
+                <option>Pinned</option>
+              </select>
+            </div>
+          </div>
+          <div class="machine" id="usage"></div>
+          <div class="machine" id="fileList"></div>
+          <div class="row" id="filePages">
+            <button class="push" id="backFiles">Previous</button
+            ><button id="moreFiles">Next</button>
+          </div>
+        </section>
+        <section id="summary">
+          <div class="banner">
+            <h1>Fleet overview</h1>
+            <p id="activity"></p>
+            <div class="row">
+              <button id="new" class="primary">＋ New job</button
+              ><button id="add">＋ Add worker</button>
+            </div>
+          </div>
+          <div id="metrics"></div>
+          <div id="drainNotice" role="status" hidden></div>
+          <div class="row section">
+            <h2>Machines</h2>
+            <span id="machineCount" class="count"></span
+            ><span class="push faint" id="reservations">Scheduling reservations</span>
+            <button class="push" id="maintenance" hidden>Drain fleet</button>
+          </div>
+          <div id="nodes"></div>
+        </section>
+        <section id="queue">
+          <div class="row section">
+            <h2>Jobs</h2>
+            <span id="jobCount" class="count"></span
+            ><button class="push primary" id="another" hidden>
+              ＋ New job
+            </button>
+            <div class="controls row">
+              <input
+                id="search"
+                type="search"
+                placeholder="Search jobs or agents…"
+                aria-label="Search jobs"
+              /><select id="filter" aria-label="Filter by state">
+                <option>All jobs</option>
+                <option>Running</option>
+                <option>Queued</option>
+                <option>Finished</option>
+                <option>Succeeded</option>
+                <option>Failed</option>
+                <option>Lost</option>
+                <option>Cancelled</option>
+                <option>Stopping</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" id="jobFilters" hidden>
+            <input type="search" id="agentFilter" placeholder="Agent name or key ID" aria-label="Filter by agent" />
+            <input
+              type="search"
+              id="tagFilter"
+              placeholder="Exact tag"
+              aria-label="Filter by tag"
+            />
+            <label>From <input type="date" id="since" /></label
+            ><label>Through <input type="date" id="until" /></label>
+            <button class="push" id="hooks" hidden>Webhook</button
+            ><a href="#docs/http">API docs</a>
+          </div>
+          <div id="jobs"></div>
+          <div class="row" id="pager" hidden>
+            <span id="range"></span
+            ><button class="push" id="prev">Previous</button
+            ><button id="next">Next</button>
+          </div>
+        </section>
+      </main>
+    </div>
+    <dialog id="modal" aria-labelledby="title">
+      <div class="row">
+        <h2 id="title"></h2>
+        <button id="close" class="push" aria-label="Close">×</button>
+      </div>
+      <div id="body"></div>
+      <div id="issue" role="alert"></div>
+    </dialog>
+  </body>
+</html>

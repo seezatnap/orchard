@@ -1,0 +1,27 @@
+.env
+.admin
+*.db*
+*.zip
+.venv/
+__pycache__/
+*.app/
+.DS_Store
+
+.ruff_cache/
+.playwright-cli/
+output/playwright/
+.env.r2
+
+.venv-coordinator/
+build/
+*.coordinator.lock
+
+# Generated release directories and bundled agent
+/Orchard [0-9]*/
+/orchard-agent.pyz
+
+# Local operation records
+.orchard-feedback.md
+*.key
+*.pem
+.env.*

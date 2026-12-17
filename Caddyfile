@@ -1,0 +1,6 @@
+{$DOMAIN} {
+    request_body {
+        max_size 19MB
+    }
+    reverse_proxy coordinator:8787
+}

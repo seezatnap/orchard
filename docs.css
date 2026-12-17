@@ -1,0 +1,368 @@
+.docsEntry {
+  color: var(--green);
+  font-weight: 600;
+  text-decoration: none;
+}
+.docsEntry:hover {
+  text-decoration: underline;
+}
+#login .docsEntry {
+  display: block;
+  text-align: center;
+  margin-top: 16px;
+  font-size: 13px;
+}
+.docTop,
+.saveDocs,
+.snippetBar,
+.docFind {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.docTop {
+  margin: 4px 0 26px;
+  flex-wrap: wrap;
+}
+.docTop h1 {
+  font-size: 31px;
+}
+.docTop svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  width: 18px;
+  height: 18px;
+}
+.docFind {
+  position: relative;
+  margin-left: auto;
+  width: min(35vw, 380px);
+}
+.docFind input {
+  padding: 10px 40px;
+  width: 100%;
+}
+.docFind svg,
+.docFind kbd {
+  position: absolute;
+  pointer-events: none;
+  color: var(--muted);
+}
+.docFind svg {
+  left: 13px;
+}
+.docFind kbd {
+  right: 12px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--paper);
+}
+.docFind:focus-within kbd,
+.docFind:has(input:not(:placeholder-shown)) kbd {
+  display: none;
+}
+.saveDocs {
+  padding: 10px 14px;
+  gap: 7px;
+}
+.docLayout {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+.docSidebar {
+  position: sticky;
+  top: 20px;
+  max-height: calc(100svh - 40px);
+  overflow: auto;
+}
+.docSidebar select {
+  display: none;
+}
+.docLinks h2 {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.075em;
+  text-transform: uppercase;
+  margin: 23px 0 6px;
+  padding: 0 12px;
+}
+.docLinks h2:first-child {
+  margin-top: 8px;
+}
+.docLinks a {
+  display: block;
+  padding: 7px 12px;
+  border-radius: 8px;
+  text-decoration: none;
+  color: #364e46;
+  font-weight: 500;
+}
+.docLinks a:hover,
+.docResults a:hover {
+  background: #edf2ed;
+}
+.docLinks a[aria-current] {
+  background: #dceee3;
+  color: #0f5d40;
+  font-weight: 650;
+}
+.docPages {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: clamp(20px, 3.3vw, 45px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.docPage {
+  font-size: 15px;
+  line-height: 1.65;
+  color: #354c44;
+}
+.docPage h1,
+.docPage h2,
+.docPage h3 {
+  color: var(--ink);
+  scroll-margin-top: 22px;
+}
+.docPage h1 {
+  font-size: 29px;
+}
+.docPage h2 {
+  margin: 32px 0 12px;
+  font-size: 21px;
+  letter-spacing: -0.025em;
+}
+.docPage h3 {
+  font-size: 17px;
+}
+.docPage strong {
+  letter-spacing: 0;
+}
+.docPage p {
+  color: inherit;
+  margin: 10px 0 16px;
+}
+.docPage p:last-child {
+  margin-bottom: 0;
+}
+.docPage li {
+  margin: 10px 0;
+}
+.docPage ol,
+.docPage ul {
+  padding-left: 24px;
+}
+.docPage li::marker {
+  color: var(--green);
+  font-weight: 650;
+}
+.docPage a {
+  color: var(--green);
+  text-underline-offset: 3px;
+  font-weight: 550;
+}
+.docPage :not(pre) > code {
+  background: #eff4f0;
+  color: #14583e;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.docSnippet {
+  margin: 14px 0 18px;
+  border-radius: 11px;
+  overflow: hidden;
+  background: #132d28;
+}
+.snippetBar {
+  background: #1e3e36;
+  color: #c2e4d0;
+  padding: 7px 12px 7px 16px;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.snippetBar span {
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  font-size: 11px;
+}
+.snippetBar button {
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid #668077;
+  color: white;
+  background: transparent;
+  padding: 3px 10px;
+}
+.snippetBar button:hover {
+  background: #35564c;
+}
+.docSnippet pre,
+.docSnippet pre code {
+  white-space: pre;
+  overflow-wrap: normal;
+  color: #dcfce7;
+}
+.docSnippet pre {
+  max-height: 440px;
+  margin: 0;
+  border-radius: 0;
+  padding: 16px 18px;
+  tab-size: 2;
+}
+.docTable {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: auto;
+  margin: 18px 0;
+}
+.docTable tr {
+  cursor: auto;
+}
+.docTable th,
+.docTable td {
+  white-space: normal;
+  vertical-align: top;
+  text-align: left;
+  min-width: 110px;
+  max-width: none;
+  font-size: 14px;
+  line-height: 1.55;
+  color: inherit;
+  padding: 12px;
+}
+.docTable th {
+  background: #eef4ef;
+  font-weight: 650;
+}
+.schemaLink {
+  display: inline-block;
+  margin-bottom: 14px;
+}
+.operation {
+  border-top: 1px solid var(--line);
+  scroll-margin-top: 22px;
+}
+.operation summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 0;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+.operation summary:after {
+  content: "+";
+  margin-left: auto;
+  color: var(--green);
+}
+.operation[open] summary:after {
+  content: "−";
+}
+.operation summary b {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: #125c44;
+  width: 53px;
+}
+.operation summary .post {
+  color: #275c95;
+}
+.operation summary .delete {
+  color: #9e472c;
+}
+.operation summary span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.docResults a {
+  display: grid;
+  gap: 4px;
+  text-decoration: none;
+  color: var(--ink);
+  padding: 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.docResults b {
+  color: var(--green);
+  font-size: 17px;
+}
+.docResults span {
+  color: #495d54;
+}
+@media (max-width: 950px) {
+  header nav {
+    flex-wrap: wrap;
+  }
+  .docLayout {
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 16px;
+  }
+  .docTop {
+    margin-bottom: 16px;
+  }
+  .docTop h1 {
+    font-size: 26px;
+  }
+}
+@media (max-width: 800px) {
+  .docLayout {
+    display: block;
+  }
+  .docLinks {
+    display: none;
+  }
+  .docSidebar {
+    position: static;
+    margin-bottom: 14px;
+  }
+  .docSidebar select {
+    display: block;
+    width: 100%;
+    font-weight: 550;
+    color: var(--green);
+  }
+  .docFind {
+    order: 3;
+    width: 100%;
+    margin-top: 7px;
+  }
+  .saveDocs {
+    margin-left: auto;
+    padding: 7px 10px;
+  }
+  .docPage h1 {
+    font-size: 24px;
+  }
+  .docPage h2 {
+    font-size: 19px;
+  }
+  .docPages {
+    padding: 19px;
+  }
+  .docTop .count {
+    display: none;
+  }
+  header nav button {
+    padding: 7px 9px;
+  }
+}
+@media (max-width: 425px) {
+  .docTop h1 {
+    font-size: 22px;
+  }
+  .saveDocs {
+    font-size: 12px;
+  }
+  .saveDocs svg {
+    display: none;
+  }
+}

@@ -1,0 +1,25 @@
+services:
+  coordinator:
+    build: .
+    env_file:
+      - path: .env.r2
+        required: false
+    restart: unless-stopped
+    environment:
+      ORCHARD_ADMIN: ${ORCHARD_ADMIN:?Set ORCHARD_ADMIN}
+    volumes:
+      - jobs:/data
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+volumes:
+  jobs:
+  certificates:

@@ -1,0 +1,50 @@
+name: Mac build and integration tests
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.lock -r requirements-test.lock
+      - run: python -m unittest -v
+      - run: node --test test_login.cjs
+      - run: bash Install.command --package
+      - run: PYTHON=python bash "Build Coordinator.command"
+      - run: python coordinator/test_engine.py "build/coordinator/Orchard Coordinator.app/Contents/MacOS/orchard-server" -v
+      - run: xcrun swiftc -typecheck examples/metal/main.swift
+      - name: Assemble downloads
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "v$(python -c 'import releases; print(releases.VERSION)')"
+            test "$(uname -m)" = arm64
+          fi
+          python agent_bundle.py
+          mkdir dist
+          cp Orchard-Mac.zip Orchard-Coordinator-Mac.zip orchard-agent.pyz upgrade.py build/linux/Orchard-Linux.tar.gz build/linux/worker.pyz dist/
+          cd dist
+          shasum -a 256 * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orchard
+          path: dist/
+  draft:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    needs: mac
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Orchard
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

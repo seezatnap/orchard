@@ -1,0 +1,147 @@
+# REST API
+
+## Versions and maintenance
+
+GET /fleet returns coordinator_version, release (latest stable version, digest and check time if known), draining and pending_uploads. Worker entries include the last worker_version, managed_updates support and update state. Older workers can report an empty version. Poll clients must wait for worker_versions before sending those fields.
+
+- POST /workers/{uid}/update with `{"version":"0.6.20"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
+- DELETE /workers/{uid}/update cancels a queued or draining update or clears a failure. It returns 409 once installation has begun.
+- POST /maintenance with `{"drain":true}` stops new leases across the fleet. Running work continues. Send `{"drain":false}` to resume. This admin setting clears when the coordinator restarts.
+
+## Worker trust and job sensitivity
+
+On 0.6.19+, `GET /fleet` reports `worker_trust: true`, the caller's `allow_untrusted` and a boolean `untrusted` per worker. Verify support before enrollment. Admins issue a dedicated key with `POST /keys` and `{"role":"worker","name":"external","untrusted":true}`. This property is permanent. Existing worker keys remain trusted. For agent and submit keys only, `allow_untrusted` defaults to false. Admins can change this via `POST /keys/{uid}/untrusted-access` with `{"allow_untrusted":true}` or false. Revoking permission prevents future leases and leaves active attempts alone.
+
+`POST /jobs` accepts a strict JSON boolean `sensitive` (default true). Python supports `client.run("true", sensitive=True)`. Only a native job with `sensitive:false`, an explicit untrusted worker ID in `target` and an authorized key can run on that host. Untargeted jobs always use trusted workers. Retries inherit sensitivity and recheck route permissions. Job details, history and wait results include `sensitive` and `untrusted`. Earlier records default to sensitive.
+
+A 422 `trusted_worker_required` means the job needs a trusted target. A 403 `untrusted_access_denied` requires a different target or an administrator's permission. A 403 `untrusted_retry_denied` requires the owner or administrator. Artifact conflicts return 422 `sensitive_artifact` or `untrusted_artifact`. Read the returned hint before resubmitting.
+
+Send JSON to the coordinator with an `Authorization: Bearer <key>` header. Response timestamps are Unix seconds. Check [key permissions](ACCESS.md#choose-a-key) and [set your environment variables](QUICKSTART.md#connect-from-a-terminal) first.
+
+## Fleet availability
+
+Coordinator 0.6.18 supports `POST /workers/{uid}/gpu-reserve` with an admin key and a JSON body such as `{"cpu":6,"ram":24}`. Use the worker ID from `GET /fleet`. Both fields are required integers between zero and the last advertised CPU and host GiB totals. Success returns the saved values. Two zeros clear the reserve even if GPU support is disabled. Unknown workers return 404, a positive reserve without an advertised GPU returns 409, and invalid amounts return 422.
+
+Each worker reports the configured `gpu_reserve` and remaining `gpu_hold`, each with `cpu` and `ram`. For CPU-only placement subtract both `used` and `gpu_hold` from each total, flooring at zero. For GPU jobs subtract only `used` and check the GPU slot. Older coordinators omit these fields. [Scheduling example](COORDINATOR.md#reserve-capacity-for-gpu-jobs).
+
+Starting in 0.6.15, the coordinator advertises `worker_platform` in poll responses. Compatible workers then send `platform` and `arch`, such as `linux` and `x86_64`. Read them on worker entries in `GET /fleet`. Missing or empty values mean unknown. Set `target` to the worker ID if the command requires a particular OS or architecture.
+
+On 0.6.11, worker records in `GET /fleet` include `availability`, a human-readable `availability_reason` and `seen` (last heartbeat in Unix seconds, or zero). Use the following states to interpret scheduling delays.
+
+| Availability | Meaning |
+| --- | --- |
+| `pending` | Registered, awaiting the first heartbeat |
+| `online` | Connected and accepting compatible work within capacity |
+| `paused` | Connected, with new assignments paused |
+| `draining` | Connected and finishing jobs and uploads before a planned disconnect |
+| `disconnected` | Worker explicitly confirmed the end of a drain |
+| `offline` | At least 20 seconds without a heartbeat and no confirmed disconnect |
+
+`online` remains true during pause and drain. Workers send the optional `drain` field on `POST /poll` only after a response advertises `drain_status: true`. A final paused poll with `drain: "disconnected"` marks the worker disconnected immediately. The next ordinary poll restores its connected state. If a worker cannot send that last poll, the heartbeat can expire. The coordinator cannot infer the cause or promise a reconnect time. Older workers can still pause and time out.
+
+`GET /fleet` reads the coordinator’s database. A worker can be offline or awaiting its first poll and still appear in a successful snapshot. An empty fleet is also valid. If the request returns HTTP 502, 503 or 504, check the coordinator and any proxy in front of it. Compare the dashboard on the coordinator’s own machine with the remote address. If only the remote address fails, check that the proxy points to the running server and port.
+
+The 0.6.10 Python client and dashboard retry this read twice, after 0.5 and 1.5 seconds. A response with `Retry-After` ends these immediate retries. For custom clients, respect that header. Avoid replaying `POST /jobs` or `POST /poll` after a gateway error. The first request may already have created or leased a job. Check job history before submitting again.
+
+## Submit a job
+
+```bash
+curl -sS "http://127.0.0.1:8787/jobs" \
+  -H "Authorization: Bearer $ORCHARD_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"command":"echo hello","cpu":1,"ram":2,"tags":["demo"],"priority":5}'
+```
+
+Use `bundle` for a base64 ZIP or tar.gz, or `source` for a completed R2 upload. The coordinator validates it before returning an ID. Add `required` (relative file paths), `tools` (program names) and `requirements` (a relative pip file) as needed. The server stamps `agent` from the authenticated key. Filter with `GET /jobs?agent=NAME_OR_ID`.
+
+Before reading or encoding the archive, compare its size in bytes with `GET /storage`. Since 0.6.7, `inline_archive_limit` is 12 MiB before base64 encoding and `inline_expanded_limit` is 128 MiB after extraction. Use those limits as defaults on older coordinators. When `backend` is `r2`, prefer multipart [source uploads](R2.md) up to `file_limit` and send only the ID in `source`. The [agent CLI](AGENT.md#submit-a-large-archive) does this automatically. A POST body above 19,000,000 bytes can trigger HTTP 413 while the client is still sending, which some clients report as a broken pipe.
+
+Starting with 0.6.5, send `"restricted": true` to require an [offline CPU worker](ACCESS.md#restricted-offline-workers). Inspect worker entries in `GET /fleet` for `restricted`. Missing or false means native. Combining restricted mode with GPU or a prebuilt environment returns HTTP 422. A mode mismatch leaves the job queued with a `waiting` reason. Retries retain the requested mode. A restricted job can report `restricted_access` for permission errors and `requirements_failed` for an unsuccessful offline install.
+
+In 0.6.4, inspect worker entries in `GET /fleet` under `keys` for `environments` and `datasets`. Set optional `environment` and `dataset` on `POST /jobs` to exact names from the same worker. Names are case-sensitive. Paths and combining `environment` with `requirements` return 422. A valid but unavailable name leaves the job queued with a `waiting` explanation. The worker sets `VIRTUAL_ENV` and PATH for the selected Python environment and exposes read-only data at `$ORCHARD_DATASET`. See [worker setup](ACCESS.md#read-only-worker-resources).
+
+Starting with 0.6.3, R2 checks archive integrity at `POST /uploads/{oid}/complete`. A malformed source upload returns HTTP 400. The command starts at the extracted project root. Write collected files to `$ORCHARD_OUTPUT` and request `GET /jobs/{uid}/files?signed=true` to get all download links in one call.
+
+Invalid requests return `error.code`, `error.phase`, `error.message`, `error.hint`, `error.status` and an optional `error.field`. For example, a corrupt ZIP returns HTTP 422 with `invalid_archive`. Fix the project and resubmit. No job is queued.
+
+## Reuse inputs and adjust reservations
+
+If `GET /storage` advertises `source_digest_lookup: true`, optionally include `reuse_sha256` in `POST /sources`. Supply the lowercase SHA-256 of the exact archive bytes with the usual size, name and kind. A response with `reused: true` returns an existing validated ID for the same key and size. Use that ID immediately as `source`. Otherwise proceed with multipart upload and completion. The lookup digest is separate from the completion checksum.
+
+For parallel jobs, stage one archive before submitting the batch. With both storage capabilities enabled, send `kind`, `name`, `size`, `reuse_hours` (for example 24) and `reuse_sha256` together. A digest hit returns an ID without a multipart session. On a miss, finish the upload and then pass its ID as `source` in each `POST /jobs` with the same bearer key. Two simultaneous uploads can both miss because only completed, validated sources qualify.
+
+In 0.6.14 a rejected source reference returns HTTP 409 with `error.code=source_unavailable`, `error.field=body.source` and recovery steps. Unknown IDs, expired sources and IDs belonging to other keys give the same response. No job was queued by that request. Check `GET /sources` with the original key, including subsequent pages. Reuse an available ID or stage again with a reuse window. Reusing a validated source checks required files and current size limits without waiting for an archive validator.
+
+On 0.6.9+, queued job details, history, fleet and streaming wait updates expose `queue_position` (one-based) and `queue_size` across the whole fleet, independent of filters. Both follow the scheduler’s priority and submission order before worker matching. Jobs in retry backoff are excluded from the count and have no position. Workers skip jobs that cannot run on that worker. Use `waiting` to interpret capacity constraints.
+
+Check `GET /storage` for `source_reuse: true`. On R2, send optional `reuse_hours` on `POST /sources` for availability across successful and cancelled jobs. Select a completed ID with `GET /sources` and submit `source` with the same key. [Reuse rules and limits](R2.md#reuse-a-source).
+
+Queued jobs expose `waiting` on status, history and fleet views. It reports the requested reservation and currently free capacity on a matching worker when other jobs hold resources. Before the first attempt, send `POST /jobs/{uid}/resources` with any subset of `{"ram":3,"cpu":2,"timeout":14400}`. The response includes the ID, revised reservations, timeout and queue reason. A job that has already started returns 409. An agent can only change its own jobs.
+
+An execution timeout on worker 0.6.17+ leaves the job failed with `failure.code=timeout`. The worker stops the command before collecting partial output. Collection may extend wall time past the deadline. After completion, read `files` for R2 or use `GET /jobs/{uid}/output` if `inline` is true. Validate downloaded content before using it. Explicit cancellation and lease loss can prevent collection. A wait request timeout leaves the command running.
+
+Orchard 0.6.8 adds queued timeout edits and an optional `timeout_warning` string on submission and job detail. For jobs with uploaded inputs, the warning appears if you omit `timeout` or specify at most 300 seconds for more than 12 MiB of expanded files. Set an explicit timeout of 1–604800 seconds per attempt. The default is 3600. Download and setup count against the limit. Queue time does not. Editing the timeout recalculates the warning. CPU or RAM edits preserve it. Inside a job, `ORCHARD_CPU` is the reserved core count and `ORCHARD_RAM_GIB` and `ORCHARD_RAM` give reserved GiB on 0.6.8+ workers.
+
+## Use an R2 result as input
+
+With Orchard 0.6.12, look for `artifact_inputs: true` in `GET /storage` and on an eligible worker in `GET /fleet`. Find the `id` of a `kind: artifact` entry from `GET /jobs/{uid}/files?attempt=1` or omit the query for the latest attempt. Add `"input_artifact": "FILE_ID"` to `POST /jobs`. The field accepts one 32-character lowercase hexadecimal ID alongside optional `source` or `bundle`. The command gets the path in `$ORCHARD_INPUT_ARTIFACT`.
+
+The producing job must have succeeded or failed under the same submitting key. A missing, expired, oversized or unverified file, a log, an upload or a different key results in HTTP 422 before queuing. Manual retries recheck eligibility. Status includes `artifact_info` with producer job, attempt, name, size and SHA-256. On completion, `artifact_available` describes current reuse eligibility and `project_retained` describes archive retention separately. Check `replayable` for the combined result.
+
+Workers advertise `artifact_inputs` only after a poll reply offers it. The assigned worker posts its active lease to `/jobs/{uid}/input-artifact` to obtain a short-lived download URL for the reserved file. The route accepts no file ID. A transfer or checksum failure stops the attempt before the command starts with `artifact_input_failed`.
+
+## Wait for results
+
+After submitting, keep the returned ID. Any key with job read access can wait. One authenticated request stays open through queueing, execution, automatic retries and output publication.
+
+```bash
+curl -sS --fail-with-body -H "Authorization: Bearer $ORCHARD_KEY" \
+  "$ORCHARD_URL/jobs/$JOB_ID/wait"
+```
+
+HTTP 200 returns the same job detail as `GET /jobs/{uid}`, including `state`, `code`, `attempts`, `failure`, the final log tail, `output` and `files`. Check `state` for succeeded, failed, cancelled or lost. HTTP 200 means the wait finished. Artifact bytes are downloaded separately. Completed jobs return immediately.
+
+For `inline: true`, `GET /jobs/{uid}/output` returns a ZIP. For R2, use `GET /jobs/{uid}/files?signed=true` even after a failed command. The inline route returns HTTP 404 with `error.code` set to `r2_output` if R2 artifacts are available or `no_output` when nothing is available for the current attempt. Use [the agent output command](AGENT.md#download-output-after-a-job) for one ZIP with either backend.
+
+Omit `timeout` to wait until completion. An optional `?timeout=30` bounds the wait in seconds (0–604800). HTTP 202 returns the current detail with `ended: null` when time runs out. Disconnecting or timing out leaves the job alone. Reattach with the same ID. A manual retry creates a different ID.
+
+For long jobs behind proxies, request server-sent events. A comment keeps idle streams active about every 10 seconds.
+
+```bash
+curl -NsS -H "Authorization: Bearer $ORCHARD_KEY" \
+  "$ORCHARD_URL/jobs/$JOB_ID/wait?stream=true"
+```
+
+Each `job.update` carries a JSON snapshot with state, attempt, queue reason, log tail and any active RAM warning. Use `memory_warning.id` to deduplicate. Updates can coalesce. For a complete log history use the log cursor. The last event is `job.finished` with full detail, `wait.timeout` with current detail, or `error` with the usual error envelope if access is revoked midstream. An interrupted connection without a final event is safe to reattach.
+
+Orchard 0.6.11 Python waits reattach to the same job up to three times after a dropped stream, connection timeout or HTTP 502, 503 or 504. Delays are 0.5, 1.5 and 3 seconds. The retry budget spans the entire wait. Authentication failures and HTTP responses with `Retry-After` return directly to the caller. A reattached stream can repeat the current snapshot.
+
+### Recover from an interrupted result read
+
+The 0.6.13 Python SDK retries `status` and `artifacts` after connection failures, read timeouts, incomplete HTTP reads and HTTP 502, 503 or 504. It waits 0.5, 1.5 and 3 seconds before retrying the same GET. An HTTP response with `Retry-After` ends immediate retries. The wait stream has its own retry budget. A failed result read does not justify resubmitting a job. If a submission response is lost, check job history before issuing another POST.
+
+For an interrupted R2 transfer, request a fresh URL for the same file ID. Resume from the number of bytes already saved and check the returned byte range, total size and SHA-256. See [R2 download recovery](R2.md#download-recovery).
+
+## Inspect a job
+
+Replace `JOB_ID` with the returned `id`. The first request returns state, attempts, output availability and the latest log tail. The second reads timestamped records.
+
+```bash
+export JOB_ID="JOB_ID"
+curl -sS "$ORCHARD_URL/jobs/$JOB_ID" -H "Authorization: Bearer $ORCHARD_KEY"
+curl -sS "$ORCHARD_URL/jobs/$JOB_ID/logs?after=0" -H "Authorization: Bearer $ORCHARD_KEY"
+```
+
+Use `records[].text` to read indexed console output. Unfiltered pages also include `chunks` as an array of plain strings. Omit `after` on the first request to see a snapshot of the job's rolling `log` when no records exist. In that case `tail_only: true` means the cursor has not advanced. Display the snapshot in place. Pass `after=0` to start indexed replay and `records_only=true` to omit the extra text array.
+
+Job detail and lists expose `memory_warning` while a running attempt exceeds its RAM reservation. The object contains a stable event ID, job ID, attempt, sample time, RSS and reserved bytes, ratio and suggested action. It is a snapshot at warning time. For the latest sample, request `GET /jobs/{uid}/metrics?points=2`. Read `GET /jobs/{uid}/logs?warnings_only=true&after=0` to replay typed events in `records[].warning`. Resume with the numeric log cursor `next`. A log record is historical and may refer to a previous attempt. [How to respond](AGENT.md#respond-to-high-memory-use).
+
+In 0.6.18, repeated warnings up to 5% over budget have empty `text` for five minutes after the last printed warning in the attempt. These records still carry `warning` and advance the cursor. Read `next` and `done` even when `chunks` is empty. Use `warnings_only=true` without a text query for complete event history.
+
+Check `failure` and `attempts[].failure` for the phase, code, message and correction. Failed or lost jobs with temporary inputs expose a Unix deadline in `inputs_until`. The original key or admin can request `GET /jobs/{uid}/inputs` to fetch the inline bundle or a temporary R2 URL. [See the troubleshooting guide](AGENT.md#diagnose-a-failure).
+
+Use the returned `next` as the next `after` value. Read until `done` is true. For examples of cancellation, retries and priority changes, see [Control execution](JOBS.md#control-execution). For file transfers, see the [R2 API](R2.md#api-overview).
+
+## Endpoints
+
+Select an operation to inspect parameters, request bodies and responses. Job updates from workers require the assigned lease. Use the OpenAPI schema to generate a client.

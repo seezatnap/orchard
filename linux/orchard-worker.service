@@ -1,0 +1,39 @@
+[Unit]
+Description=Orchard Linux CPU worker
+Wants=network-online.target
+After=network-online.target tailscaled.service
+ConditionPathExists=/etc/orchard/worker.key
+
+[Service]
+Type=simple
+User=orchard-worker
+Group=orchard-worker
+StandardInput=file:/etc/orchard/worker.key
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -u /opt/orchard/worker.pyz /etc/orchard/worker.json
+Restart=on-failure
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+InaccessiblePaths=-/run/tailscale
+IPAddressDeny=169.254.169.254/32
+TasksMax=1024
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
