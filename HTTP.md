@@ -4,9 +4,17 @@
 
 GET /fleet returns coordinator_version, release (latest stable version, digest and check time if known), draining and pending_uploads. Worker entries include the last worker_version, managed_updates support and update state. Older workers can report an empty version. Poll clients must wait for worker_versions before sending those fields.
 
-- POST /workers/{uid}/update with `{"version":"0.6.20"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
+- POST /workers/{uid}/update with `{"version":"0.6.21"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
 - DELETE /workers/{uid}/update cancels a queued or draining update or clears a failure. It returns 409 once installation has begun.
 - POST /maintenance with `{"drain":true}` stops new leases across the fleet. Running work continues. Send `{"drain":false}` to resume. This admin setting clears when the coordinator restarts.
+
+## Project transfers and heartbeats
+
+Starting with 0.6.21, workers send a paused first `POST /poll` to negotiate capabilities. When the coordinator advertises `deferred_bundles: true`, include that flag on subsequent polls. An inline assignment then contains `deferred_bundle: true` and an empty `bundle`. Register the lease immediately and keep polling with the active job while a separate task downloads its project.
+
+The assigned worker sends `POST /jobs/{uid}/bundle` with its worker credential and a JSON body containing the current `lease`. The response contains the original archive bytes. Verify `Content-Length` and `X-Orchard-SHA256` before unpacking. An expired, cancelled, finished or mismatched lease returns HTTP 409. R2 sources continue to use the existing download flow.
+
+Upgrade both ends for this behavior. Older peers still transfer inline archives in the poll response. During a mixed rollout, stage large projects with `upload-source` and submit their source ID when R2 is available. A worker that loses contact for 60 seconds still stops its jobs. The coordinator expires leases after 90 seconds.
 
 ## Worker trust and job sensitivity
 

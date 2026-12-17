@@ -1,6 +1,7 @@
 """Trusted-code runner. Only the polling loop admits new jobs."""
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -258,6 +260,55 @@ class Run:
         self.phase = ""
         return str(dest)
 
+    def download_bundle(self, client, archive):
+        """Stream on the job thread, using the launcher's coordinator transport."""
+        self.phase = "\nDownloading inline project"
+        deadline = self.start + self.j["timeout"]
+
+        def check():
+            self.check()
+            if time.monotonic() >= deadline:
+                raise ValueError("Timed out downloading inline project")
+
+        request = urllib.request.Request(
+            client.url + "/jobs/" + self.j["id"] + "/bundle",
+            json.dumps({"lease": self.j["lease"]}).encode(),
+            {
+                "Authorization": "Bearer " + client.key,
+                "Content-Type": "application/json",
+            },
+        )
+
+        def fetch():
+            with client.http.open(
+                request, timeout=min(15, max(1, deadline - time.monotonic()))
+            ) as response:
+                size = int(response.headers.get("Content-Length", "0"))
+                if not 0 < size <= projects.INLINE_ARCHIVE:
+                    raise ValueError("Invalid inline project length")
+                digest = hashlib.sha256()
+                with archive.open("wb") as sink:
+                    while sink.tell() < size:
+                        check()
+                        chunk = response.read1(min(projects.CHUNK, size - sink.tell()))
+                        if not chunk:
+                            raise OSError("Incomplete inline project")
+                        sink.write(chunk)
+                        digest.update(chunk)
+                        self.phase = (
+                            f"\nDownloading inline project · {sink.tell()}/{size} bytes"
+                        )
+                if digest.hexdigest() != response.headers.get("X-Orchard-SHA256"):
+                    raise ValueError("Inline project checksum mismatch")
+                check()
+
+        try:
+            transfers.retry(fetch, check)
+        except (OSError, http.client.HTTPException) as exc:
+            raise ValueError(
+                f"Inline project download failed ({type(exc).__name__}). Check the worker connection and lease."
+            ) from exc
+
     def execute(self, work, out, client):
         j, policy = self.j, self.limits
         if not (
@@ -275,7 +326,14 @@ class Run:
                 "Restricted workers only accept CPU jobs without prebuilt environments."
             )
         bundle = j.pop("bundle")
-        if j.get("source"):
+        if j.get("deferred_bundle"):
+            archive = work.parent / "inline.archive"
+            self.download_bundle(client, archive)
+            self.stage = "preparation"
+            unpack(archive, work, check=self.check)
+            archive.unlink()
+            self.phase = ""
+        elif j.get("source"):
             self.phase = "\nDownloading project"
             archive = work.parent / "project.zip"
 
@@ -565,7 +623,7 @@ class Run:
             delay = min(30, delay * 2)
 
 
-WORKER_VERSION = "0.6.20"
+WORKER_VERSION = "0.6.21"
 
 
 def load_engine(request, directory):
@@ -668,6 +726,9 @@ def session(policy, client, stop, paused, interval, draining, failed):
     if offline:
         inventory["environments"] = {}
     capabilities = {}
+    # Negotiate before accepting *any* work, even on the first poll after
+    # startup or an engine switch. Older servers reject unknown body fields.
+    negotiating = True
     drain_status = False
     uploads = threading.BoundedSemaphore(2)
     reports = threading.BoundedSemaphore(2)
@@ -709,7 +770,7 @@ def session(policy, client, stop, paused, interval, draining, failed):
                     dict(
                         payload,
                         active={k: r.progress() for k, r in running.items()},
-                        paused=paused.is_set() or draining_now,
+                        paused=negotiating or paused.is_set() or draining_now,
                         r2=True,
                         observations=True,
                         **capabilities,
@@ -718,7 +779,10 @@ def session(policy, client, stop, paused, interval, draining, failed):
                 if final_poll or stop.is_set():
                     break
                 drain_status = reply.get("drain_status", False)
+                negotiating = False
                 capabilities = {"projects": True} if reply.get("projects") else {}
+                if reply.get("deferred_bundles"):
+                    capabilities["deferred_bundles"] = True
                 if reply.get("artifact_inputs"):
                     capabilities["artifact_inputs"] = True
                 if reply.get("worker_versions"):
@@ -799,6 +863,7 @@ def session(policy, client, stop, paused, interval, draining, failed):
                         break
                     if e.code == 422:
                         capabilities = {}
+                        negotiating = True
                     e.close()
                     if e.code in (401, 403):
                         break

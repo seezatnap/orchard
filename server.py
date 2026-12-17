@@ -1832,6 +1832,9 @@ class Progress(Strict):
 
 
 class Poll(Resources):
+    deferred_bundles: bool = Field(
+        False, description="Fetch inline projects separately after acquiring a lease."
+    )
     worker_version: str = Field("", pattern=r"^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})?$")
     managed_updates: bool = False
     update_failed: str = Field("", max_length=24)
@@ -1860,6 +1863,28 @@ class Poll(Resources):
         default_factory=list, max_length=projects.RESOURCE_LIMIT
     )
     projects: bool = False
+
+
+@app.post("/jobs/{uid}/bundle", response_class=Response)
+def leased_bundle(uid: str, body: storage.RequestBody, node=worker):
+    """Download the original ZIP or tar.gz for this worker's active attempt."""
+    # Don't hold a writer lock or a WAL snapshot while sending the archive.
+    with snapshot() as (c, now):
+        row = c.execute(
+            """SELECT bundle FROM jobs WHERE id=? AND node=? AND lease=?
+               AND state='running' AND expires>?""",
+            (uid, node, body.lease, now),
+        ).fetchone()
+    if not row:
+        raise HTTPException(409, "Inactive job lease")
+    if not row["bundle"]:
+        raise HTTPException(404, "This job has no inline project.")
+    data = base64.b64decode(row["bundle"], validate=True)
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={"X-Orchard-SHA256": hashlib.sha256(data).hexdigest()},
+    )
 
 
 @app.post("/poll")
@@ -1968,9 +1993,21 @@ def poll(p: Poll, node=worker):
                     "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=? WHERE id=?",
                     (node, lease, now + 90, now, uid),
                 )
-                bundle = c.execute(
-                    "SELECT bundle FROM jobs WHERE id=?", (uid,)
-                ).fetchone()[0]
+                if p.deferred_bundles:
+                    # Keep archive bytes off the lease-renewal connection, even
+                    # for old queued or retried jobs without project metadata.
+                    deferred = bool(
+                        c.execute(
+                            "SELECT length(CAST(bundle AS BLOB)) FROM jobs WHERE id=?",
+                            (uid,),
+                        ).fetchone()[0]
+                    )
+                    bundle = ""
+                else:
+                    deferred = False
+                    bundle = c.execute(
+                        "SELECT bundle FROM jobs WHERE id=?", (uid,)
+                    ).fetchone()[0]
                 limits = store.summary(c)
                 if untrusted:
                     # Share only execution inputs. New coordinator metadata stays private by default.
@@ -2005,6 +2042,7 @@ def poll(p: Poll, node=worker):
                             k: s["artifact_info"][k] for k in ("size", "sha256")
                         }
                 return {
+                    "deferred_bundles": True,
                     "drain_status": True,
                     "worker_platform": True,
                     "worker_versions": True,
@@ -2019,6 +2057,7 @@ def poll(p: Poll, node=worker):
                         id=uid,
                         lease=lease,
                         bundle=bundle,
+                        deferred_bundle=deferred,
                         storage=limits,
                         attempt=r["attempt"],
                         observations=p.observations,
@@ -2026,6 +2065,7 @@ def poll(p: Poll, node=worker):
                     ),
                 }
         return {
+            "deferred_bundles": True,
             "drain_status": True,
             "worker_platform": True,
             "worker_versions": True,
