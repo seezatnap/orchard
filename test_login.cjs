@@ -21,7 +21,7 @@ async function tab(storage, status = 200) {
       removeItem: k => storage.delete(k),
     },
     window: {addEventListener(name, callback) {events[name] = callback;}},
-    document: {getElementById: element, addEventListener(){}},
+    document: {getElementById: element, addEventListener(name, fn){(events['document:'+name]??=[]).push(fn);}},
     location: {hash:"#docs", reload(){reloads++;}},
     OrchardDocs: {open(){}},
     setInterval(){},
@@ -513,4 +513,39 @@ test("coordinator updates require a managed admin and a newer verified asset", a
   assert.equal(cancel.hidden,true);
   render({coordinator_version:"2.0.0"});
   assert.match(element("coordinatorProgress").textContent,/updated to v2.0.0/);
+});
+
+test("key rotation distinguishes normal revocation and emergency stop",async()=>{
+  const {element,context,events}=await tab(new Map());
+  vm.runInContext('data={keys:[{id:"abc",role:"agent",name:"build"}]};refresh=()=>{}',context);
+  element("modal").open=true;
+  element("modal").close=()=>{};
+  const requests=[];
+  context.fetch=async(path,opts)=>{
+    requests.push([path,opts.method]);
+    return {ok:true,json:async()=>({ok:true})};
+  };
+  let accepted=false;
+  context.confirm=message=>{
+    assert.match(message,/cancel queued jobs and prevent retries/);
+    assert.match(message,/lets active attempts finish/);
+    assert.match(message,/immediate termination/);
+    return accepted;
+  };
+  const revoke=stop=>Promise.all(events["document:click"].map(fn=>fn({
+    target:{dataset:{revoke:"abc",stop},closest(selector){return selector.includes("[data-revoke]") ? this : null;}}
+  })));
+  await revoke("yes");
+  assert.equal(requests.length,0);
+  accepted=true;
+  await revoke();
+  await revoke("yes");
+  assert.deepEqual(requests,[["/keys/abc","DELETE"],["/keys/abc?cancel_active=true","DELETE"]]);
+});
+
+test("metrics truncation stays visible even with an empty history",async()=>{
+  const {element,context}=await tab(new Map());
+  element("processes").querySelector=()=>({});
+  context.measurements({samples:[],processes:[],truncated:true},{});
+  assert.match(element("charts").innerHTML,/omitted/);
 });

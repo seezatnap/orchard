@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from upgrade import FILES, REPO, asset_info, version
 
-VERSION = "0.6.25"
+VERSION = "0.6.26"
 latest = {}
 INTERVAL = 3600
 
