@@ -67,6 +67,8 @@ async def run(server, listener, database, service):
                         )
                         and not server.should_exit
                     ):
+                        # Release long waits before ASGI shutdown.
+                        service.signals.publish(None)
                         event("installing")
                         server.should_exit = True
                         await task

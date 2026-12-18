@@ -461,15 +461,20 @@ class Client:
         # Only extend the retry budget once the coordinator confirms this
         # attempt can survive an outage. Never replay a submission.
         delays = iter(JOB_READ_DELAYS)
-        held = None
+        held = last = None
         while True:
             try:
                 for update in self._wait_stream(uid):
                     if update is not None:
+                        last = update
                         held = update if update.get("hold_lease") else None
                     yield update
                 return
             except TRANSIENT_READ_ERRORS as exc:
+                # A planned restart also preserves queued jobs, even though
+                # those jobs have no lease yet. Reattach by ID, never submit.
+                if getattr(exc, "kind", None) == "coordinator_restarting":
+                    held = last
                 if retry_read(exc, delays, fallback=10 if held else None):
                     if held:
                         # Also yield between connection attempts so a cancelled

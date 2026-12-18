@@ -3,11 +3,10 @@
 import os
 import platform
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import closing
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -41,6 +40,7 @@ class CoordinatorUpdate:
             {"state": "failed", "problem": failure} if failure else {"state": "idle"}
         )
         self.stage = None
+        self.transfers = 0
 
     @property
     def draining(self):
@@ -50,7 +50,31 @@ class CoordinatorUpdate:
     def installing(self):
         return self.status["state"] == "installing"
 
-    def request(self, target):
+    @contextmanager
+    def transfer(self):
+        # Registration and completion span two SQLite transactions with
+        # object-store I/O in between. Never freeze halfway through either.
+        with self.lock:
+            if self.installing:
+                raise HTTPException(
+                    503, "Coordinator restarting. Retry after reconnect."
+                )
+            self.transfers += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.transfers -= 1
+
+    def describe(self, c):
+        with self.lock:
+            status = dict(self.status)
+            transfers = self.transfers
+        if status["state"] == "draining":
+            status["handoff"] = dict(upgrade.handoff(c), transfers=transfers)
+        return status
+
+    def request(self, target, mode="live"):
         with self.lock:
             if self.status["state"] not in ("idle", "failed"):
                 raise HTTPException(409, "A coordinator update is already in progress.")
@@ -68,7 +92,7 @@ class CoordinatorUpdate:
                 )
             # Each attempt owns a fresh immutable snapshot. A cancelled download
             # can finish in the background but cannot become the active stage.
-            request = {"state": "downloading", "version": target}
+            request = {"state": "downloading", "version": target, "mode": mode}
             threading.Thread(
                 target=self._prepare, args=(request, digest), daemon=True
             ).start()
@@ -103,7 +127,7 @@ class CoordinatorUpdate:
                 if self.status is request:
                     self.stage = tmp, new, backup
                     tmp = None
-                    self.status = {"state": "draining", "version": target}
+                    self.status = {**request, "state": "draining"}
         except Exception as exc:  # noqa: BLE001 - always publish a terminal state for the background task
             # Fail closed without disclosing paths, redirects or local settings.
             problem = (
@@ -134,22 +158,19 @@ class CoordinatorUpdate:
             stage[0].cleanup()
 
     def begin_install(self, transaction):
-        """Called by the engine. Serialize the idle check with leases and upload creation."""
+        """Seal writes only after every remaining lease can survive a restart."""
         if not self.draining:
             return False
         try:
             with transaction() as (c, _), self.lock:
                 if self.status["state"] != "draining":
                     return False
-                if c.execute(
-                    "SELECT 1 FROM jobs WHERE state IN ('running','stopping') LIMIT 1"
-                ).fetchone():
+                counts = upgrade.handoff(c)
+                if self.transfers or upgrade.blocked(counts):
                     return False
-                if c.execute(
-                    "SELECT 1 FROM objects WHERE state='pending' LIMIT 1"
-                ).fetchone():
+                if self.status.get("mode") != "live" and any(counts.values()):
                     return False
-                self.status = {**self.status, "state": "installing"}
+                self.status = {**self.status, "state": "installing", "handoff": counts}
                 return True
         except sqlite3.Error:
             # A failed commit must not leave the write gate permanently closed.
@@ -163,34 +184,6 @@ class CoordinatorUpdate:
         tmp, new, backup = self.stage
         with tmp:
             target = self.status["version"]
-            upgrade.verify_mac("coordinator", target, self.current, new)
-            with tempfile.NamedTemporaryFile(
-                prefix=database.name + ".before-" + target + "-",
-                dir=database.parent,
-                delete=False,
-            ) as snapshot:
-                try:
-                    with (
-                        closing(sqlite3.connect(database)) as db,
-                        closing(sqlite3.connect(snapshot.name)) as dest,
-                    ):
-                        db.backup(dest)
-                except Exception:
-                    os.unlink(snapshot.name)
-                    raise
-            upgrade.replace(self.current, new, backup, quiet=True)
-            try:
-                release_lock()
-                # LaunchServices starts a separate app instance. Never inherit
-                # the private helper environment (R2 credentials and admin key).
-                subprocess.run(
-                    ["/usr/bin/open", "-n", self.current, "--args", "--after-update"],
-                    env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
-                    check=True,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                )
-            except (OSError, subprocess.CalledProcessError):
-                self.current.rename(new)
-                backup.rename(self.current)
-                raise
+            upgrade.swap_coordinator(
+                self.current, new, backup, target, database, release_lock
+            )

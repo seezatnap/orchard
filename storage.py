@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -277,6 +277,10 @@ class Store:
                 attempt = c.execute(
                     "SELECT attempt FROM jobs WHERE id=?", (job,)
                 ).fetchone()[0]
+                c.execute(
+                    "UPDATE jobs SET input_pending=0 WHERE id=? AND input_pending=1",
+                    (job,),
+                )
                 # The response can be lost after R2 and SQLite both committed.
                 # Resume only this lease's pending object, before charging quota.
                 existing = c.execute(
@@ -531,6 +535,7 @@ def register(
     validate_upload,
     error_model,
     snapshot,
+    protect_transfer,
 ):
     async def storage_error(request, exc):
         log.warning("R2 operation failed (%s)", type(exc).__name__)
@@ -614,15 +619,17 @@ def register(
                 "next": offset + 50 if len(rows) > 50 else None,
             }
 
+    transfer_guard = Depends(protect_transfer)
+
     @app.post("/sources")
-    def source(body: SourceUpload, who=user):
+    def source(body: SourceUpload, who=user, _guard=transfer_guard):
         """Start a ZIP or tar.gz upload with kind=source. For parallel jobs stage once with reuse_hours, then submit the same ID with the uploading key. With reuse_sha256, a matching source returns reused=true and needs no upload. Otherwise send parts and complete the upload first."""
         if body.kind != "source" or not body.size:
             raise HTTPException(422, "Expected a nonempty project ZIP or tar.gz")
         return store.start(transaction, who, body, reuse_hours=body.reuse_hours)
 
     @app.post("/jobs/{uid}/uploads")
-    def artifact(uid: str, body: Upload, node=worker):
+    def artifact(uid: str, body: Upload, node=worker, _guard=transfer_guard):
         if body.kind == "source":
             raise HTTPException(422, "Expected a job output")
         return store.start(transaction, node, body, uid)
@@ -655,7 +662,7 @@ def register(
             }
         },
     )
-    def complete(oid: str, body: Complete, who=uploader):
+    def complete(oid: str, body: Complete, who=uploader, _guard=transfer_guard):
         """Finalize multipart data. Source archives are checked for integrity, expansion limits and safe paths before they become ready."""
         store.require()
         with transaction() as (c, _):

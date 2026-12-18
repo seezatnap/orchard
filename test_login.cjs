@@ -507,6 +507,13 @@ test("coordinator updates require a managed admin and a newer verified asset", a
   assert.equal(cancel.hidden,false);
   assert.equal(update.hidden,true);
   assert.match(element("coordinatorProgress").textContent,/1 active · 2 pending uploads/);
+  const handoff = {protected:12,resumable_uploads:2,legacy:0,preparing:0,uploads:0,stopping:0,transfers:0};
+  const live = {state:"draining", version:"2.0.0", mode:"live", handoff};
+  render({coordinator_update:live});
+  assert.match(element("coordinatorProgress").textContent,/12 protected · 2 resumable uploads.*keep running/);
+  Object.assign(handoff, {legacy:1,preparing:2,uploads:3,stopping:4,transfers:5});
+  render({coordinator_update:live});
+  assert.match(element("coordinatorProgress").textContent,/Waiting for 1 without.*4 stopping.*2 preparing.*3 uploads.*5 upload requests/);
   await cancel.onclick();
   assert.deepEqual(calls[1],["/coordinator/update",undefined,"DELETE"]);
   render({coordinator_update:{state:"installing",version:"2.0.0"}});

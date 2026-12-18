@@ -130,7 +130,7 @@ def upload(
     return oid
 
 
-def download(client, sign, sink, check=lambda: None):
+def download(client, sign, sink, check=lambda: None, *, reconnect=None):
     """Resume an interrupted stream using fresh, short-lived range requests."""
     digest = hashlib.sha256()
     offset = 0
@@ -175,4 +175,4 @@ def download(client, sign, sink, check=lambda: None):
         if link["sha256"] and digest.hexdigest() != link["sha256"]:
             raise ValueError("R2 checksum mismatch")
 
-    retry(fetch, check)
+    retry(fetch, check, reconnect)

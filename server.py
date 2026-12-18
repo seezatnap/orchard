@@ -32,6 +32,7 @@ import control
 import projects
 import releases
 import storage
+import upgrade
 from diagnostics import diagnose
 
 store = storage.Store(storage.settings())
@@ -395,6 +396,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "grace": "INTEGER DEFAULT 0",
         "deadline": "REAL",
         "result_backend": "TEXT",
+        "input_pending": "INTEGER NOT NULL DEFAULT 0",
         "result_bytes": "INTEGER NOT NULL DEFAULT 0",
         "log_offset": "INTEGER DEFAULT 0",
         "log_bytes": "INTEGER DEFAULT 0",
@@ -444,6 +446,9 @@ with closing(sqlite3.connect(db)) as conn, conn:
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     control.telemetry_setup(conn)
+    if "input_pending" not in fields:
+        conn.execute(f"""UPDATE jobs SET input_pending=1 WHERE state='running'
+            AND {upgrade.LEGACY_PREPARING}""")
     cancel_pending(conn, time.time(), REVOKED_OWNER)
 
 
@@ -848,12 +853,16 @@ class ReleaseUpdate(Strict):
     version: str = Field(pattern=r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 
+class CoordinatorRelease(ReleaseUpdate):
+    mode: Literal["live", "idle"] = "live"
+
+
 @app.post("/coordinator/update", status_code=202)
-def update_coordinator(request: ReleaseUpdate, who=admin):
-    """Stage the latest stable Mac coordinator, drain work, back up and restart."""
+def update_coordinator(request: CoordinatorRelease, who=admin):
+    """Stage the latest Mac release. Live mode preserves recoverable work. Idle mode waits for all work."""
     if not coordinator_update:
         raise HTTPException(409, "Use the manual updater for this installation.")
-    return coordinator_update.request(request.version)
+    return coordinator_update.request(request.version, request.mode)
 
 
 @app.delete("/coordinator/update")
@@ -1242,6 +1251,14 @@ def validate_upload(row, sha256):
         return inspect_upload(dict(row, sha256=sha256), include_paths=True)
 
 
+async def protect_transfer():
+    if coordinator_update:
+        with coordinator_update.transfer():
+            yield
+    else:
+        yield
+
+
 storage.register(
     app,
     store,
@@ -1254,6 +1271,7 @@ storage.register(
     validate_upload,
     ErrorResponse,
     snapshot,
+    protect_transfer,
 )
 
 
@@ -1690,7 +1708,7 @@ def fleet(
             "storage": store.summary(c),
             "linux_download": LINUX_BUNDLE.is_file(),
             "coordinator_version": app.version,
-            "coordinator_update": coordinator_update.status
+            "coordinator_update": coordinator_update.describe(c)
             if coordinator_update
             else None,
             "draining": draining,
@@ -1844,6 +1862,8 @@ async def wait_changes(uid, who, timeout, request=None):
         heartbeat_at = clock() + 10
         while True:
             changed.clear()
+            if coordinator_update and coordinator_update.installing:
+                raise Restarting()
             expired = deadline is not None and clock() >= deadline
             job = await asyncio.to_thread(wait_snapshot, uid, who, full=expired)
             if job["ended"] is not None:
@@ -1905,6 +1925,14 @@ async def stream_wait(uid, who, timeout):
                 yield ": keep-alive\n\n"
             else:
                 yield f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+    except Restarting:
+        body = failure(
+            503,
+            "Coordinator restarting.",
+            code="coordinator_restarting",
+            hint="Reconnect to the same job.",
+        ).body.decode()
+        yield f"event: error\ndata: {body}\n\n"
     except HTTPException as exc:
         # The HTTP headers are already on the wire. Carry the normal error envelope.
         body = failure(exc.status_code, exc.detail).body.decode()
@@ -2127,6 +2155,7 @@ def renew(body: Renew, node=worker):
 
 
 class Poll(Resources):
+    recover_inputs: bool = False
     hold_lease: bool = Field(
         False,
         description="Keep new attempts through outages until worker reconciliation. Requires hold_lease negotiation.",
@@ -2221,6 +2250,11 @@ def poll(p: Poll, node=worker):
             charge_gpu(hold, s)
             a = p.active.get(r["id"])
             if a and a.lease == r["lease"]:
+                if a.metrics:
+                    c.execute(
+                        "UPDATE jobs SET input_pending=0 WHERE id=? AND input_pending=1",
+                        (r["id"],),
+                    )
                 control.sample(
                     c,
                     r["id"],
@@ -2325,6 +2359,10 @@ def poll(p: Poll, node=worker):
                     bundle = c.execute(
                         "SELECT bundle FROM jobs WHERE id=?", (uid,)
                     ).fetchone()[0]
+                if not p.recover_inputs and (
+                    deferred or s.get("source") or s.get("input_artifact")
+                ):
+                    c.execute("UPDATE jobs SET input_pending=1 WHERE id=?", (uid,))
                 limits = store.summary(c)
                 if untrusted:
                     # Share only execution inputs. New coordinator metadata stays private by default.
@@ -2360,6 +2398,7 @@ def poll(p: Poll, node=worker):
                         }
                 return {
                     "hold_lease": True,
+                    "recover_inputs": True,
                     "compact_heartbeats": True,
                     "deferred_bundles": True,
                     "drain_status": True,
@@ -2386,6 +2425,7 @@ def poll(p: Poll, node=worker):
                 }
         return {
             "hold_lease": True,
+            "recover_inputs": True,
             "compact_heartbeats": True,
             "deferred_bundles": True,
             "drain_status": True,
@@ -2528,7 +2568,7 @@ def finish(uid: str, f: Finish, node=worker):
             )
             c.execute(
                 """UPDATE jobs SET state='queued',memory_warning=NULL,attempt=attempt+1,ready=?,started=NULL,node=NULL,
-                        lease=NULL,expires=NULL,deadline=NULL,result_backend=NULL,grace=0,log='',log_bytes=0,log_offset=0 WHERE id=?""",
+                        lease=NULL,expires=NULL,deadline=NULL,result_backend=NULL,input_pending=0,grace=0,log='',log_bytes=0,log_offset=0 WHERE id=?""",
                 (now + delay, uid),
             )
             return {"ok": True, "retry_at": now + delay}

@@ -295,7 +295,7 @@ function renderVersion() {
   button.hidden = !canUpdate || pending;
   button.disabled = cancel.disabled = updateBusy;
   $("updateTarget").textContent = latest ? " → v" + latest : "";
-  button.title = "Update the coordinator after jobs and uploads finish";
+  button.title = "Restart the coordinator while protected jobs keep running";
   cancel.hidden = !data.admin || !["failed", "downloading", "draining"].includes(update?.state);
   cancel.textContent = update?.state === "failed" ? "Dismiss" : "Cancel update";
   const notice = $("coordinatorNotice");
@@ -305,9 +305,23 @@ function renderVersion() {
   if (update?.state === "downloading") {
     message = "Downloading and verifying coordinator v" + update.version + " from GitHub…";
   } else if (update?.state === "draining") {
-    const count = data.jobs.filter(active).length;
-    message = "Coordinator v" + update.version + " verified. Dispatch paused · " + count +
-      " active · " + (data.pending_uploads ?? 0) + " pending uploads. The coordinator will restart when idle.";
+    const h = update.handoff;
+    message = "Coordinator v" + update.version + " verified. Dispatch paused · ";
+    if (update.mode === "live" && h) {
+      const blockers = [
+        [h.legacy, "without a recoverable lease or storage assignment"],
+        [h.stopping, "stopping"],
+        [h.preparing, "preparing on older workers"],
+        [h.uploads, "uploads without worker recovery"],
+        [h.transfers, "upload requests in progress"],
+      ].filter(([n]) => n).map(([n, label]) => n + " " + label);
+      message += h.protected + " protected · " + h.resumable_uploads + " resumable uploads. " +
+        (blockers.length ? "Waiting for " + blockers.join(", ") + "." :
+          "Ready to restart. Protected jobs keep running.");
+    } else {
+      message += data.jobs.filter(active).length + " active · " + (data.pending_uploads ?? 0) +
+        " pending uploads. The coordinator will restart when idle.";
+    }
   } else if (update?.state === "installing") {
     message = "Installing coordinator v" + update.version + ". This dashboard will reconnect automatically.";
   } else if (update?.state === "failed") {
@@ -322,7 +336,7 @@ function renderVersion() {
 async function changeCoordinator(cancel) {
   if (updateBusy || !data?.admin || !data.coordinator_update) return;
   const version = data.release?.version;
-  if (!cancel && !confirm("Update the coordinator to v" + version + " from GitHub? After verification, new assignments pause. Running jobs and uploads finish first. Orchard backs up the app and database, restarts, then resumes dispatch. macOS may ask for Keychain access.")) return;
+  if (!cancel && !confirm("Update the coordinator to v" + version + " from GitHub? Protected jobs keep running and their uploads can resume. New assignments pause after verification. Orchard waits for work that cannot safely reconnect, backs up the app and database, restarts, then resumes dispatch. macOS may ask for Keychain access.")) return;
   updateBusy = true;
   $("updateCoordinator").disabled = $("cancelCoordinator").disabled = true;
   try {

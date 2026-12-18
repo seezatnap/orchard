@@ -16,12 +16,15 @@ This updates the Python job engine under the existing worker account. The local 
 
 ### Update the coordinator
 
-Install the [Mac coordinator manually](OPERATIONS.md#upgrade-from-an-earlier-release) once to get 0.6.25 or newer. Keep **Orchard Coordinator.app** in a writable folder on Apple silicon, with its database outside the app. Standalone Python and Docker servers use manual upgrades.
+**Starting with a coordinator already on 0.6.27**, the dashboard can restart it during protected jobs. The updater in 0.6.25 and 0.6.26 still waits for the entire fleet to become idle. For the first move from 0.6.26, see the [one-time live upgrade](OPERATIONS.md#one-time-live-upgrade-from-0626). Standalone Python and Docker servers use manual upgrades.
 
-1. Sign in as an admin. When GitHub has a newer stable release with a coordinator ZIP and checksum, choose **Update** beside the version at the top of the dashboard. Check the target version and confirm.
-2. Dispatch continues while Orchard downloads and checks the release, SHA-256, app identity, version and code signature. The build is ad-hoc signed. This trusts the GitHub release publisher.
-3. Orchard pauses new assignments and shows the remaining jobs and pending uploads. Submissions queue. A disconnected job awaiting reconnection or an unfinished upload can delay the update. **Cancel update** before installation to remove the update pause. Any separate fleet drain stays in effect.
-4. Once idle, the server briefly goes offline to back up SQLite, replace the app and relaunch with the saved settings. Workers stay online. Dispatch resumes after restart, except on machines spun down individually. Check for a Keychain prompt on the Mac if the dashboard takes time to reconnect. Confirm the new version in the top bar.
+1. As an admin, choose **Update** beside the version and confirm. Leave the workers running. Keep **Orchard Coordinator.app** in a writable folder on Apple silicon, with the database outside the app.
+2. Dispatch continues during download and verification of the GitHub release, SHA-256, app identity, version and ad-hoc code signature. This trusts the GitHub release publisher.
+3. Orchard pauses new assignments. The banner counts protected jobs and resumable worker uploads separately from any blockers. A job can keep running if its worker negotiated lease recovery and its result backend is recorded. Orchard waits for older workers to finish fetching inputs, incompatible jobs to finish, stop requests to resolve and non-resumable uploads to clear. A source upload abandoned by a client can delay restart until cleanup. **Cancel update** removes the update pause before installation. Independent pauses remain in effect.
+4. When safe, the coordinator briefly goes offline to back up SQLite, replace the app and relaunch. Workers continue executing commands and hold results locally during the outage. Running attempts retain their worker, lease, reservation, storage backend and attempt number. Submissions accepted before the restart stay queued. While the server is down, new requests may fail. Check job history before resubmitting.
+5. Check the top bar for the new version. Workers reconnect and dispatch resumes, except on machines spun down individually. If the dashboard takes time to reconnect, check the Mac for Keychain prompts and startup errors. Database size, disk speed and prompts affect downtime.
+
+Keep the original worker processes and storage configuration in place. Normal command timeouts, untrusted worker deadlines and cancellation still apply. Worker crashes can lose unsent results. Use the [idle option](HTTP.md#versions-and-maintenance) if a future release requires all work to finish before migration.
 
 The previous app stays alongside the new one with a `.before-VERSION` suffix. The private SQLite snapshot is beside the database with a `.before-VERSION-` suffix and a random identifier. Keep both until you verify the upgrade. If macOS rejects the launch command, Orchard restores the previous app. If the new app opens but cannot start its server, check its Activity tab and Keychain access on the Mac before considering a manual restore.
 

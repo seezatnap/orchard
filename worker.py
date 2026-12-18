@@ -244,6 +244,21 @@ class Run:
         if self.cancelled.is_set():
             raise ValueError("Transfer cancelled")
 
+    def reconnect_input(self):
+        """Wait for a fresh lease handshake without extending the job timeout."""
+        if not self.j.get("hold_lease"):
+            return
+        deadline = self.start + self.j["timeout"]
+        self.confirmed.clear()
+        while True:
+            self.check()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Timed out reconnecting during input download")
+            if self.confirmed.wait(min(0.25, left)):
+                self.check()
+                return
+
     def stage_artifact(self, scratch, client):
         j = self.j
         info = j["artifact_info"]
@@ -271,7 +286,9 @@ class Run:
 
         try:
             with dest.open("xb") as sink:
-                transfers.download(client, sign, sink, self.check)
+                transfers.download(
+                    client, sign, sink, self.check, reconnect=self.reconnect_input
+                )
         except (OSError, ValueError, http.client.HTTPException) as exc:
             # Network errors may include a private signed URL.
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
@@ -325,7 +342,7 @@ class Run:
                 check()
 
         try:
-            transfers.retry(fetch, check)
+            transfers.retry(fetch, check, self.reconnect_input)
         except (OSError, http.client.HTTPException) as exc:
             raise ValueError(
                 f"Inline project download failed ({type(exc).__name__}). Check the worker connection and lease."
@@ -373,7 +390,9 @@ class Run:
                 return link
 
             with archive.open("wb") as sink:
-                transfers.download(client, sign, sink, self.check)
+                transfers.download(
+                    client, sign, sink, self.check, reconnect=self.reconnect_input
+                )
             self.stage = "preparation"
             unpack(archive, work, j["storage"]["file_limit"], self.check)
             archive.unlink()
@@ -699,7 +718,7 @@ class Run:
             delay = min(30, delay * 2)
 
 
-WORKER_VERSION = "0.6.26"
+WORKER_VERSION = "0.6.27"
 
 
 def load_engine(request, directory):
@@ -939,6 +958,8 @@ def _connected(policy, client, shutdown, paused, interval, draining, failed, exp
                 capabilities = {"projects": True} if reply.get("projects") else {}
                 if reply.get("hold_lease"):
                     capabilities["hold_lease"] = True
+                    if reply.get("recover_inputs"):
+                        capabilities["recover_inputs"] = True
                 if reply.get("deferred_bundles"):
                     capabilities["deferred_bundles"] = True
                 if reply.get("artifact_inputs"):

@@ -23,6 +23,8 @@ When the 0.6.24 CLI sees `hold_lease: true` during a wait, it continues reconnec
 
 The 0.6.23 agent requests a compact [fleet snapshot](HTTP.md#fleet-availability) and retries HTTP 500, 502, 503 and 504 or interrupted reads up to twice. If the gateway still fails without a structured Orchard error, look for `error.code=fleet_unavailable` and `error.status`. Check the coordinator and proxy before retrying. A failed fleet read alone cannot establish that a worker is offline. Compare `coordinator_version` and each `worker_version` to check installed versions. The `release` field reports what is available. Both the coordinator and worker need 0.6.22 or newer for [independent lease renewal](HTTP.md#project-transfers-and-heartbeats). A fleet read never renews a job lease.
 
+When a 0.6.27 coordinator installs a verified upgrade, the wait stream can report `coordinator_restarting`. The 0.6.27 CLI and SDK reconnect to the same ID, including queued jobs that receive this signal. During the restart, results can stay temporarily on the worker. If your submission lost its response, check job history before submitting again. Never restart a worker to recover an in-flight result.
+
 ## Give each agent an identity
 
 In **Access keys**, choose **Agent**, enter a distinct name and save the one-time key outside your project. Agents can read fleet jobs, commands, logs and output files. They can submit work and control only their own jobs. All jobs run under the worker account. Only give access to trusted agents. Keep admin and storage credentials away from agents and their jobs.

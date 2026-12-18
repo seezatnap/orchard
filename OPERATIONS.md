@@ -1,4 +1,4 @@
-# Orchard 0.6.26
+# Orchard 0.6.27
 
 A small, self-hosted job queue for macOS and Linux workers you control. Submit a directory and a Bash command via Python, CLI, JSON API or browser. Each native worker runs the command directly on the host, so Swift, Metal, MLX, PyTorch MPS, C++ and native CPU tooling can use the hardware. Install dependencies on each eligible machine or bootstrap them in your command. There is no container image builder.
 
@@ -44,9 +44,9 @@ See the [Mac coordinator guide](COORDINATOR.md) for setup, moving an existing da
 
 ## Upgrade from an earlier release
 
-On a Mac coordinator running 0.6.25 or later, use [Update in the dashboard](COORDINATOR.md#update-the-coordinator) for subsequent releases. The one-time upgrade from earlier builds still requires manual installation. Existing 0.6.24 workers can stay connected.
+For a managed Mac coordinator on 0.6.27 or later, [Update in the dashboard](COORDINATOR.md#update-the-coordinator) preserves protected jobs. Existing 0.6.24 and newer workers can stay connected. Update their engines individually to 0.6.27 for input download recovery. The 0.6.25 and 0.6.26 dashboard updater requires an idle fleet. If currently on 0.6.26, you can instead use the [one-time live upgrade](#one-time-live-upgrade-from-0626). From 0.6.25 or earlier, finish jobs and uploads first because those leases lack a recorded result backend.
 
-Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.26 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
+Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.27 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
 
 You can stage Mac updates with --apply during an active run. The updater waits for you to quit the app and never terminates it. Keep the terminal open. For a rolling worker upgrade, drain one worker at a time while the others take new jobs. A job pinned to a draining worker waits for that worker to return.
 
@@ -58,11 +58,27 @@ For the first upgrade to 0.6.24, plan an idle cutover. Older assignments still u
 4. Confirm a new heartbeat in Fleet after each change. For a failed update, drain or stop the affected component before restoring its .before-VERSION copy. Check database compatibility before reverting a coordinator.
 
 ```bash
-python3 upgrade.py coordinator 0.6.26 --apply
-python3 upgrade.py mac 0.6.26 --apply
-sudo python3 -I upgrade.py linux 0.6.26 --apply
-python3 upgrade.py agent 0.6.26 --apply
+python3 upgrade.py coordinator 0.6.27 --apply
+python3 upgrade.py mac 0.6.27 --apply
+sudo python3 -I upgrade.py linux 0.6.27 --apply
+python3 upgrade.py agent 0.6.27 --apply
 ```
+
+### One-time live upgrade from 0.6.26
+
+Use this only on the Mac hosting the 0.6.26 coordinator. Use the reviewed 0.6.27 copy of `upgrade.py` once the release is published. The helper stages the verified app and checks the database twice. It never quits an app for you.
+
+1. Check that you have enough free space for the new app and SQLite backup. In Fleet, cancel any pending dashboard update, choose **Drain fleet** to pause new assignments and pause new submissions. Leave workers running. Use the database path shown in the Mac app under **Storage**.
+2. Run the command below on the coordinator Mac. Adjust the example database path and use `--path` for a nonstandard app location.
+
+```bash
+python3 upgrade.py coordinator 0.6.27 --apply \
+  --live-database "$HOME/Library/Application Support/Orchard Coordinator/orchard.db"
+```
+
+3. If the check reports blockers, keep the coordinator running. Retry after those clear, or resume dispatch to postpone the upgrade. Older workers whose projects lack a process sample may need to start their command or register an output first.
+4. **Only after the helper prints Staged**, quit Orchard Coordinator normally, leaving workers and the terminal open. The helper waits for the old processes to exit, locks and rechecks the database, saves the backup and relaunches the app. Check for a Keychain prompt. Confirm version 0.6.27 and the original running job IDs in Fleet. If the final check fails, the helper attempts to reopen the old app.
+5. The helper cannot prevent new submissions or detect the in-memory drain flag on 0.6.26. Keep the fleet paused through the switch. Jobs still obey timeouts and cancellation deadlines. If you cannot confirm these conditions, use the idle dashboard update.
 
 ### Manual migration
 

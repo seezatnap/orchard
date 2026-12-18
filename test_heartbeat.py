@@ -121,6 +121,59 @@ class Heartbeats(Coordinator):
                 stop.set()
                 thread.join(10)
 
+    def test_input_reconnect_requires_lease_handshake(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        project = self.project()
+        self.user.run("true", project=project)
+        poll = {
+            "host": "test",
+            "cpu": 2,
+            "ram": 4,
+            "active": {},
+            "deferred_bundles": True,
+            "hold_lease": True,
+        }
+        self.assertTrue(
+            self.worker.call("/poll", dict(poll, paused=True))["recover_inputs"]
+        )
+        job = self.worker.call("/poll", dict(poll, recover_inputs=True))["job"]
+        run = worker.Run(job, {})
+        dest = self.dir / "inline.archive"
+        original = self.worker.http.open
+        offline = threading.Event()
+
+        def interrupted(*args, **kwargs):
+            if not offline.is_set():
+                offline.set()
+                raise ConnectionError()
+            return original(*args, **kwargs)
+
+        run.confirmed.set()
+        with (
+            patch.object(self.worker.http, "open", side_effect=interrupted) as fetch,
+            patch("transfers.time"),
+            ThreadPoolExecutor() as pool,
+        ):
+            download = pool.submit(run.download_bundle, self.worker, dest)
+            try:
+                self.assertTrue(offline.wait(3))
+                time.sleep(0.3)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertFalse(download.done())
+                run.reconcile(True)
+                download.result(timeout=4)
+            finally:
+                run.kill("cancel")
+        self.assertEqual(dest.read_bytes(), project.read_bytes())
+        expired = worker.Run(job, {})
+        expired.start -= job["timeout"] + 1
+        with self.assertRaises(TimeoutError):
+            expired.reconnect_input()
+        run.reconcile(False)
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            run.reconnect_input()
+
     def test_download_checks_integrity_deadline_and_cancellation(self):
         uid = self.user.run("true", project=self.project())
         job = self.worker.call(

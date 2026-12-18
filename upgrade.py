@@ -8,12 +8,14 @@ import os
 import platform
 import plistlib
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 REPO = "seezatnap/orchard"
@@ -142,8 +144,163 @@ def verify_mac(component, release, current, new):
             )
 
 
-def install_mac(component, release, archive, current, backup):
-    new = stage_mac(component, release, archive, current)
+# Before explicit input recovery, a process sample or output registration
+# is evidence that the attempt made it past the download phase.
+LEGACY_PREPARING = """(length(CAST(bundle AS BLOB))>0 OR length(json_extract(spec,'$.source'))>0
+                 OR length(json_extract(spec,'$.input_artifact'))>0)
+            AND NOT EXISTS (SELECT 1 FROM telemetry t WHERE t.job=jobs.id AND t.attempt=jobs.attempt)
+            AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.job=jobs.id AND o.attempt=jobs.attempt AND o.kind!='source')"""
+
+
+def handoff(c, *, bootstrap=False):
+    """Use one snapshot for the Fleet preview and the final writer-locked decision."""
+    counts = {
+        "protected": 0,
+        "legacy": 0,
+        "stopping": 0,
+        "preparing": 0,
+        "resumable_uploads": 0,
+        "uploads": 0,
+    }
+    # The original 0.6.26 database does not track input recovery yet.
+    pending_sql = LEGACY_PREPARING if bootstrap else "input_pending"
+    for state, held, lease, backend, pending in c.execute(
+        f"""SELECT state,hold_lease,lease,result_backend,{pending_sql}
+           FROM jobs WHERE state IN ('running','stopping')"""
+    ):
+        if state == "stopping":
+            counts["stopping"] += 1
+        elif not held or not lease or backend not in ("local", "r2"):
+            counts["legacy"] += 1
+        elif pending:
+            counts["preparing"] += 1
+        else:
+            counts["protected"] += 1
+
+    # A worker knows the multipart ID and can re-sign or finish the same
+    # object after reconnect. A submitting client has no such lease.
+    for resumable, count in c.execute(
+        """SELECT CASE WHEN o.kind IN ('artifact','log') AND j.state='running'
+                    AND j.hold_lease=1 AND j.result_backend='r2'
+                    AND o.owner=j.node AND o.attempt=j.attempt
+                    AND (o.size=0 OR length(o.upload)>0) THEN 1 ELSE 0 END AS resumable,
+                  count(*) FROM objects o LEFT JOIN jobs j ON j.id=o.job
+           WHERE o.state='pending' GROUP BY resumable"""
+    ):
+        counts["resumable_uploads" if resumable else "uploads"] += count
+    return counts
+
+
+def blocked(counts):
+    return any(counts[k] for k in ("legacy", "stopping", "preparing", "uploads"))
+
+
+def launch_coordinator(current):
+    # LaunchServices starts a separate app instance. Never inherit
+    # the private helper environment (R2 credentials and admin key).
+    subprocess.run(
+        ["/usr/bin/open", "-n", current, "--args", "--after-update"],
+        env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def swap_coordinator(current, new, backup, target, database, release_lock):
+    """Replace only under the exclusive coordinator lock, after the listener exits."""
+    verify_mac("coordinator", target, current, new)
+    with tempfile.NamedTemporaryFile(
+        prefix=database.name + ".before-" + target + "-",
+        dir=database.parent,
+        delete=False,
+    ) as snapshot:
+        try:
+            with (
+                closing(sqlite3.connect(database)) as db,
+                closing(sqlite3.connect(snapshot.name)) as dest,
+            ):
+                db.backup(dest)
+        except Exception:
+            os.unlink(snapshot.name)
+            raise
+    replace(current, new, backup, quiet=True)
+    try:
+        release_lock()
+        launch_coordinator(current)
+    except (OSError, subprocess.CalledProcessError):
+        current.rename(new)
+        backup.rename(current)
+        raise
+
+
+def preflight(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        counts = handoff(db, bootstrap=True)
+    require(
+        not blocked(counts),
+        "Live upgrade blocked. Leave the coordinator running and retry after "
+        f"{counts['legacy']} incompatible jobs, {counts['preparing']} input downloads, "
+        f"{counts['stopping']} stopping jobs and {counts['uploads']} non-resumable uploads clear.",
+    )
+    return counts
+
+
+def bootstrap_mac(current, new, backup, release, database):
+    """One-time bridge for the 0.6.26 Mac app whose dashboard requires idle."""
+    import fcntl
+
+    database = database.expanduser().resolve(strict=True)
+    installed = plistlib.loads((current / "Contents/Info.plist").read_bytes())
+    require(
+        installed["CFBundleShortVersionString"] == "0.6.26" and release == "0.6.27",
+        "Live bootstrap requires 0.6.26 → 0.6.27. For later upgrades use Fleet.",
+    )
+    require(
+        database.is_file() and current.resolve() not in database.parents,
+        "Use the active database outside the app.",
+    )
+    require(
+        not os.path.lexists(backup), "An app backup for this version already exists."
+    )
+    with open(str(database) + ".coordinator.lock", "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise ValueError(
+                "No active coordinator lock. Check the database path and running app."
+            )
+        counts = preflight(database)
+        print(
+            f"Staged. {counts['protected']} protected jobs and {counts['resumable_uploads']} resumable uploads. "
+            "With Drain fleet enabled, quit only Orchard Coordinator normally now. Keep workers running.",
+            flush=True,
+        )
+        wait_for_mac("coordinator", live=True)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            preflight(database)
+            swap_coordinator(
+                current,
+                new,
+                backup,
+                release,
+                database,
+                lambda: fcntl.flock(lock, fcntl.LOCK_UN),
+            )
+        except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError):
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            # The operator quit a running coordinator. Bring the previous
+            # version back if the final check, backup or replacement failed.
+            if current.is_dir() and not backup.exists():
+                launch_coordinator(current)
+            raise
+
+
+def wait_for_mac(component, *, live=False):
     processes = (
         ["Orchard Coordinator", "orchard-server"]
         if component == "coordinator"
@@ -163,13 +320,21 @@ def install_mac(component, release, archive, current, backup):
         )
         if all(states):
             break
-        if not waiting:
+        if not waiting and not live:
             print(
                 "Staged. Waiting for you to drain work and quit the app. Ctrl-C cancels this update.",
                 flush=True,
             )
             waiting = True
         time.sleep(2)
+
+
+def install_mac(component, release, archive, current, backup, live_database=None):
+    new = stage_mac(component, release, archive, current)
+    if live_database:
+        bootstrap_mac(current, new, backup, release, live_database)
+        return
+    wait_for_mac(component)
     replace(current, new, backup)
     subprocess.run(["/usr/bin/open", current], check=True)
     print("Check Keychain prompts and confirm the connection in Fleet.")
@@ -238,7 +403,16 @@ def main():
         help="Install over an existing copy, retaining a backup",
     )
     parser.add_argument("--path", type=Path, help="Installed Mac app or agent path")
+    parser.add_argument(
+        "--live-database",
+        type=Path,
+        help="One-time 0.6.26 Mac coordinator upgrade. Enable Drain fleet first and provide its active SQLite path.",
+    )
     args = parser.parse_args()
+    require(
+        not args.live_database or (args.apply and args.component == "coordinator"),
+        "--live-database requires coordinator and --apply.",
+    )
     version(args.version)
     kind = args.component
     if kind in MACS:
@@ -271,7 +445,7 @@ def main():
         )
         backup = current.with_name(current.name + ".before-" + args.version)
         if kind in MACS:
-            install_mac(kind, args.version, new, current, backup)
+            install_mac(kind, args.version, new, current, backup, args.live_database)
         elif kind == "linux":
             install_linux(new, current, backup)
         else:
@@ -292,5 +466,6 @@ if __name__ == "__main__":
         OSError,
         subprocess.CalledProcessError,
         zipfile.BadZipFile,
+        sqlite3.Error,
     ) as exc:
         sys.exit(f"Orchard upgrade failed — {exc}")

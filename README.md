@@ -66,12 +66,12 @@ Jobs are sensitive by default. An [untrusted worker](ACCESS.md#untrusted-workers
 
 ## Upgrades
 
-**From Fleet** · Version pills show the coordinator and worker engines. Orchard checks GitHub hourly. On [Mac coordinators](COORDINATOR.md#update-the-coordinator) running 0.6.25 or later, admins can choose **Update** next to the version to verify, drain, back up and restart. Choose **Queue update** to switch a worker after jobs and uploads finish. Use **Spin down** on one machine to keep it online without taking new jobs, or **Drain fleet** to pause assignments across the fleet. [Plan the first upgrade](OPERATIONS.md#upgrade-from-an-earlier-release) while idle.
+**From Fleet** · Version pills show the coordinator and worker engines. Orchard checks GitHub hourly. On [Mac coordinators](COORDINATOR.md#update-the-coordinator) running 0.6.27 or later, **Update** backs up and restarts the coordinator while protected jobs keep running. Choose **Queue update** to switch a worker after jobs and uploads finish. Use **Spin down** on one machine to keep it online without taking new jobs, or **Drain fleet** to pause assignments across the fleet. See [first upgrade options](OPERATIONS.md#upgrade-from-an-earlier-release) for earlier versions.
 
 **From a terminal** · Pick a [release](https://github.com/seezatnap/orchard/releases) and use the [updater](upgrade.py) from a reviewed checkout. Without `--apply` it downloads and verifies a single asset in the current directory. Workers need no GitHub credentials.
 
 ```bash
-python3 upgrade.py agent 0.6.26
+python3 upgrade.py agent 0.6.27
 ```
 
 For an existing installation, [follow the upgrade checklist](OPERATIONS.md#upgrade-from-an-earlier-release). Upgrade the coordinator first, then drain and upgrade one worker at a time. Keep the previous apps and a database backup until you’ve confirmed the fleet is online.
