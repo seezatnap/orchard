@@ -47,6 +47,10 @@ def settings():
 
 class Store:
     def __init__(self, config):
+        self.local_budget = int(os.getenv("ORCHARD_LOCAL_RESULT_BUDGET_BYTES", "0"))
+        self.local_days = int(os.getenv("ORCHARD_LOCAL_RESULT_DAYS", "0"))
+        if min(self.local_budget, self.local_days) < 0:
+            raise ValueError("Local result budget and retention must be nonnegative.")
         self.enabled = bool(config)
         self.origin = ""
         if not self.enabled:
@@ -144,6 +148,19 @@ class Store:
             c.execute("DELETE FROM storage_config")
             c.execute("INSERT INTO storage_config VALUES(?)", (dest,))
             c.commit()
+
+    def local_usage(self, c):
+        return c.execute(
+            "SELECT coalesce(sum(result_bytes),0) FROM jobs WHERE result_bytes>0"
+        ).fetchone()[0]
+
+    def expire_local(self, c, now):
+        if self.local_days:
+            c.execute(
+                """UPDATE jobs SET result=NULL,result_bytes=0 WHERE id IN
+                (SELECT id FROM jobs WHERE result_bytes>0 AND ended<? ORDER BY ended LIMIT 16)""",
+                (now - self.local_days * DAY,),
+            )
 
     def summary(self, c):
         if not self.enabled:
@@ -325,12 +342,23 @@ class Store:
                     (oid,),
                 )
             raise
+        # The network round trip can outlive the lease. Keep the upload ID
+        # for cleanup, but do not authorize new parts after the deadline.
+        rejected = None
         with transaction() as (c, now):
+            if job:
+                try:
+                    check_lease(c, job, owner, body.lease, body.kind == "log")
+                except HTTPException as exc:
+                    rejected = exc
+                    c.execute("UPDATE objects SET state='deleting' WHERE id=?", (oid,))
             reuse_until = now + reuse_hours * 3600 if reuse_hours else None
             c.execute(
                 "UPDATE objects SET upload=?,reuse_until=? WHERE id=?",
                 (upload, reuse_until, oid),
             )
+        if rejected:
+            raise rejected
         return {
             "id": oid,
             "part_size": PART,
@@ -385,12 +413,18 @@ class Store:
             stop.wait(60)
 
 
-def check_lease(c, uid, node, lease, log_upload=False):
-    if not c.execute(
-        "SELECT 1 FROM jobs WHERE id=? AND node=? AND lease=? AND (state='running' OR (? AND state='stopping'))",
+def check_lease(c, uid, node, lease, log_upload=False, *, output=True):
+    row = c.execute(
+        "SELECT result_backend FROM jobs WHERE id=? AND node=? AND lease=? AND (state='running' OR (? AND state='stopping'))",
         (uid, node, lease, log_upload),
-    ).fetchone():
+    ).fetchone()
+    if not row:
         raise HTTPException(409, "Inactive job lease")
+    if output and row[0] != "r2":
+        raise HTTPException(
+            422,
+            "This lease was not assigned R2. Use only the result backend returned with the job.",
+        )
 
 
 def owned(c, oid, who, lease):
@@ -523,6 +557,9 @@ def register(
         with snapshot() as (c, _):
             return {
                 **store.summary(c),
+                "local_result_bytes": store.local_usage(c),
+                "local_result_budget_bytes": store.local_budget,
+                "local_result_days": store.local_days,
                 "inline_archive_limit": projects.INLINE_ARCHIVE,
                 "inline_expanded_limit": projects.INLINE,
             }
@@ -666,7 +703,7 @@ def register(
     @app.post("/jobs/{uid}/source")
     def fetch_project(uid: str, body: RequestBody, node=worker):
         with transaction() as (c, _):
-            check_lease(c, uid, node, body.lease)
+            check_lease(c, uid, node, body.lease, output=False)
             row = c.execute(
                 """SELECT o.* FROM objects o JOIN jobs j ON json_extract(j.spec,'$.source')=o.id
                               WHERE j.id=? AND o.kind='source' AND o.state='ready'""",
@@ -680,7 +717,7 @@ def register(
     def fetch_input_artifact(uid: str, body: RequestBody, node=worker):
         """Sign only the file reserved by this job for its active worker lease."""
         with transaction() as (c, _):
-            check_lease(c, uid, node, body.lease)
+            check_lease(c, uid, node, body.lease, output=False)
             row = c.execute(
                 """SELECT o.id,o.size,o.sha256 FROM objects o JOIN jobs j
                    ON json_extract(j.spec,'$.input_artifact')=o.id

@@ -184,3 +184,9 @@ Install the optional S3 emulator with `.venv/bin/python -m pip install -r requir
 ### Coordinator deadlines and observation limits
 
 On the first 0.6.26 startup, existing stopping jobs get a bounded grace plus 30 seconds from migration. Existing untrusted running attempts use the original start time plus timeout and 30 minutes. This can close overdue leases immediately. Trusted running work keeps negotiated recovery. Check the remote process before repeating work that ended without confirmation. Pending uploads for closed attempts are marked for cleanup. See the HTTP guide for sample budgets and disk headroom. Existing observations count toward the limits until retention cleanup removes them.
+
+### Local results and upgrading to 0.6.26
+
+Back up SQLite and drain active jobs and uploads before this first upgrade. Queued work keeps its inputs except for cancelled submissions from deleted keys. Older active leases have no provable result backend. They can report completion without output, but cannot add inline or multipart results. A worker may report a failed delivery if it had output. Already stored files and historical inline results are preserved by default. No worker upgrade is required for ordinary completion. Refresh the agent and SDK for local project checks.
+
+Two coordinator environment variables control local output. Both default to zero. Set ORCHARD_LOCAL_RESULT_BUDGET_BYTES to a positive byte count to cap retained base64 payloads, excluding SQLite overhead, WAL, projects and logs. Existing data counts immediately. Lowering the cap does not evict files. Set ORCHARD_LOCAL_RESULT_DAYS to a positive number of days to expire outputs by job end time, including older results. Cleanup removes up to 16 per batch at startup and about once a minute. SQLite can reuse freed pages without shrinking its file. Back up important outputs before enabling expiration.

@@ -339,6 +339,30 @@ class DownloadRecovery(unittest.TestCase):
 
 
 class Archives(unittest.TestCase):
+    def test_worker_rejected_result_fallback(self):
+        from unittest.mock import Mock
+
+        for code in (413, 422, 409):
+            job = Run({"id": "job", "lease": "x"}, {})
+            api = Mock()
+            api.call.side_effect = [
+                urllib.error.HTTPError(
+                    "http://localhost", code, "refused", {}, io.BytesIO()
+                ),
+                {},
+            ]
+            job.deliver(
+                api,
+                threading.Event(),
+                threading.Lock(),
+                {"result": "payload", "code": 0},
+            )
+            self.assertEqual(api.call.call_count, 1 if code == 409 else 2)
+            if code != 409:
+                retry = api.call.call_args.args[1]
+                self.assertIsNone(retry["result"])
+                self.assertIn("rejected output ZIP", retry["log"])
+
     def test_sensitive_projects_never_uploaded(self):
         client = Client("http://localhost", "fake")
         with tempfile.TemporaryDirectory() as tmp:

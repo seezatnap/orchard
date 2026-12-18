@@ -348,6 +348,90 @@ class R2(Coordinator):
         self.assertEqual(download().returncode, 2)
         self.assertEqual(archive.read_bytes(), b"existing")
 
+    def test_backend_bound_to_attempt(self):
+        import base64
+
+        from test_agent import zipped
+
+        inline = base64.b64encode(zipped({"src": "inert"})).decode()
+        p = {"cpu": 1, "ram": 2, "active": {}, "host": "ci", "r2": True}
+        for use_input in (False, True):
+            uid = self.user.call(
+                "/jobs",
+                {
+                    "bundle": inline if use_input else "",
+                    "command": "true",
+                    "cpu": 1,
+                    "ram": 2,
+                },
+            )["id"]
+            job = self.worker.call("/poll", p)["job"]
+            self.assertEqual(job["storage"]["backend"], "r2")
+            payload = {"lease": job["lease"], "log": "ok", "code": 0}
+            before = self.admin.call("/storage")
+            self.rejected(
+                422, self.worker.call, "/finish/" + uid, dict(payload, result=inline)
+            )
+            self.assertEqual(before, self.admin.call("/storage"))
+            self.assertEqual(self.user.status(uid)["state"], "running")
+            with self.transaction() as (db, _):
+                self.assertIsNone(
+                    db.execute("SELECT result FROM jobs WHERE id=?", (uid,)).fetchone()[
+                        0
+                    ]
+                )
+            path = self.dir / "file"
+            path.write_text("ok")
+            transfers.upload(self.worker, path, "file", "artifact", job)
+            self.worker.call(
+                "/finish/" + uid, dict(payload, result=None) if use_input else payload
+            )
+            self.rejected(
+                409, self.worker.call, "/finish/" + uid, dict(payload, result=inline)
+            )
+            self.assertEqual(self.user.status(uid)["files"][0]["name"], "file")
+            self.assertFalse(self.user.status(uid)["inline"])
+
+    def test_storage_change_at_restart(self):
+        import base64
+
+        from test_agent import zipped
+
+        p = {
+            "cpu": 1,
+            "ram": 2,
+            "active": {},
+            "host": "ci",
+            "r2": True,
+            "observations": True,
+        }
+        uid = self.user.run("true", retries=1, backoff=1)
+        job = self.worker.call("/poll", p)["job"]
+        r2 = self.storage_env
+        self.storage_env = {}
+        self.restart()
+        inline = base64.b64encode(zipped({"out": "ok"})).decode()
+        payload = {"lease": job["lease"], "log": "", "code": 1, "command_failed": True}
+        self.rejected(
+            422, self.worker.call, "/finish/" + uid, dict(payload, result=inline)
+        )
+        retry = self.worker.call("/finish/" + uid, payload)
+        self.set_clock(retry["retry_at"] + 1)
+        job = self.worker.call("/poll", p)["job"]
+        self.assertEqual(job["storage"]["backend"], "local")
+        self.storage_env = r2
+        self.restart()
+        self.rejected(
+            422,
+            self.worker.call,
+            "/jobs/" + uid + "/uploads",
+            {"lease": job["lease"], "kind": "artifact", "name": "out", "size": 2},
+        )
+        self.worker.call(
+            "/finish/" + uid, dict(payload, lease=job["lease"], result=inline)
+        )
+        self.assertTrue(self.user.status(uid)["inline"])
+
     def test_input_policy_and_cached_manifest(self):
         from test_agent import zipped
 

@@ -309,12 +309,13 @@ def dispatch(transaction):
     return True
 
 
-def maintain(transaction, stop, days):
+def maintain(transaction, stop, days, expire_local):
     cleanup = 0
     while not stop.is_set():
         try:
             if time.monotonic() >= cleanup:
                 with transaction() as (c, now):
+                    expire_local(c, now)
                     for table in ("logs", "samples"):
                         c.execute(
                             f"""DELETE FROM {table} WHERE rowid IN

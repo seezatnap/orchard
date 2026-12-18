@@ -184,3 +184,9 @@ Metrics accept one sample per second with a burst of two. Retained samples and g
 ### Project admission
 
 Project inputs are checked by archive content regardless of the extension. A blocked member returns `sensitive_project_path` with a relative path and remediation. Inline submissions and replay return 422. R2 multipart completion returns 400 after transfer and schedules deletion. Cached manifests are checked again. Old sources without complete manifests need full validation before admission and cannot satisfy a digest-only lookup. Browser and direct API clients should review inputs before upload. The coordinator cannot recall bytes already transferred.
+
+### Result delivery
+
+The lease fixes the result backend for one attempt. For R2, upload files through the signed multipart endpoints and omit `result` or send null to `POST /finish/{uid}`. For local storage, omit it or send a strict base64 ZIP (12 MiB compressed, 128 MiB expanded, 5,000 entries). Partial results from failed and timed-out jobs are accepted. Result files need safe paths and valid ZIP entries. Project credential exclusions do not apply to outputs.
+
+A rejected inline payload leaves the lease available for a corrected completion. HTTP 422 means the backend or format was wrong, 413 means a size or budget limit was exceeded, and 409 means the lease is no longer active. On 413 or 422 a worker can retry completion without the payload. A malformed historical ZIP returns 422 on download. GET /storage includes local_result_bytes, local_result_budget_bytes and local_result_days even when R2 is active.

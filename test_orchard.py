@@ -21,7 +21,11 @@ from worker import serve
 
 def test_env(**extra):
     return {
-        **{k: v for k, v in os.environ.items() if not k.startswith("ORCHARD_R2_")},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("ORCHARD_R2_", "ORCHARD_LOCAL_RESULT_"))
+        },
         "ORCHARD_STORAGE_CONFIG": os.devnull,
         "ORCHARD_CHECK_UPDATES": "0",
         **extra,
@@ -101,12 +105,16 @@ class Coordinator(unittest.TestCase):
 class Integration(Coordinator):
     def test_inline_project_admission_and_replay(self):
         import base64
+
         from test_agent import tar, zipped
 
         for make in (tar, zipped):
             blob = base64.b64encode(make({"src/orchard.db": b"inert"})).decode()
             self.rejected(
-                422, self.user.call, "/jobs", {"command": "true", "bundle": blob}
+                422,
+                self.user.call,
+                "/jobs",
+                {"command": "true", "cpu": 1, "ram": 2, "bundle": blob},
             )
         uid = self.user.run("true")
         self.user.cancel(uid)
@@ -116,6 +124,91 @@ class Integration(Coordinator):
                 (blob, uid),
             )
         self.rejected(422, self.user.retry, uid)
+
+    def test_local_result_validation(self):
+        import base64
+
+        from test_agent import tar, zipped
+
+        p = {"host": "test", "cpu": 1, "ram": 2, "active": {}}
+        uid = self.user.run("true")
+        job = self.worker.call("/poll", p)["job"]
+        path = "/finish/" + uid
+        payload = {"lease": job["lease"], "log": "", "code": 1}
+        for bad in [
+            "",
+            "bad!",
+            "abcd",
+            *(
+                base64.b64encode(x).decode()
+                for x in (
+                    tar({"file": b"data"}),
+                    zipped({"../bad": "data"}),
+                    zipped({str(i): "" for i in range(5001)}),
+                )
+            ),
+        ]:
+            self.rejected(422, self.worker.call, path, dict(payload, result=bad))
+        with (
+            zipfile.ZipFile(self.dir / "oversize.zip", "w", zipfile.ZIP_DEFLATED) as z,
+            z.open("data", "w") as out,
+        ):
+            for _ in range(129):
+                out.write(bytes(1024**2))
+        huge = base64.b64encode((self.dir / "oversize.zip").read_bytes()).decode()
+        for bad in (huge, "A" * 16777220):
+            self.rejected(422, self.worker.call, path, dict(payload, result=bad))
+        self.assertEqual(self.user.status(uid)["state"], "running")
+        blob = zipped({"output.key": "inert", "orchard.db": "inert"})
+        data = base64.b64encode(blob).decode()
+        self.worker.call(path, dict(payload, result=data, log="Timed out"))
+        self.assertEqual(self.user.call(f"/jobs/{uid}/output", raw=True), blob)
+        self.assertEqual(self.admin.call("/storage")["local_result_bytes"], len(data))
+        self.storage_env = {"ORCHARD_LOCAL_RESULT_BUDGET_BYTES": str(len(data))}
+        self.restart()
+        other = self.user.run("true")
+        lease = self.worker.call("/poll", p)["job"]["lease"]
+        self.rejected(
+            413,
+            self.worker.call,
+            "/finish/" + other,
+            dict(payload, lease=lease, result=data),
+        )
+        self.worker.call("/finish/" + other, dict(payload, lease=lease))
+        self.assertEqual(self.user.call(f"/jobs/{uid}/output", raw=True), blob)
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("UPDATE jobs SET ended=1 WHERE id=?", (uid,))
+        self.storage_env = {"ORCHARD_LOCAL_RESULT_DAYS": "1"}
+        self.restart()
+        self.rejected(404, self.user.call, f"/jobs/{uid}/output", raw=True)
+        self.assertEqual(self.admin.call("/storage")["local_result_bytes"], 0)
+
+    def test_legacy_result_and_unknown_lease(self):
+        import base64
+
+        from test_agent import zipped
+
+        blob = zipped({"legacy": "data"})
+        encoded = base64.b64encode(blob).decode()
+        old = self.user.run("true")
+        self.user.cancel(old)
+        uid = self.user.run("true")
+        job = self.worker.call(
+            "/poll", {"host": "ci", "cpu": 1, "ram": 2, "active": {}}
+        )["job"]
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("UPDATE jobs SET result=? WHERE id=?", (encoded, old))
+            db.execute("UPDATE jobs SET result_backend=NULL WHERE id=?", (uid,))
+        self.restart()
+        self.assertEqual(self.user.call(f"/jobs/{old}/output", raw=True), blob)
+        payload = {"lease": job["lease"], "code": 0, "log": ""}
+        self.rejected(
+            422, self.worker.call, "/finish/" + uid, dict(payload, result=encoded)
+        )
+        self.worker.call("/finish/" + uid, payload)
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("UPDATE jobs SET result='bad!' WHERE id=?", (old,))
+        self.rejected(422, self.user.call, f"/jobs/{old}/output", raw=True)
 
     def test_worker_platform(self):
         p = {"host": "build", "cpu": 1, "ram": 2, "active": {}}
@@ -443,7 +536,60 @@ class Integration(Coordinator):
             thread.join(5)
 
 
+def exercise_stale_result():
+    """Run only in a child with its own temporary database."""
+    import base64
+    from unittest.mock import patch
+
+    import server
+    from test_agent import zipped
+
+    check = unittest.TestCase()
+    node = server.issue(server.Key(role="worker", name="ci"), who="admin")["id"]
+    uid = server.submit(server.Job(cpu=1, ram=2, command="true"), who="admin")["id"]
+    job = server.poll(server.Poll(host="ci", cpu=1, ram=2, active={}), node=node)["job"]
+    payload = server.Finish(
+        lease=job["lease"],
+        code=0,
+        log="",
+        result=base64.b64encode(zipped({"out": "ok"})).decode(),
+    )
+    decode = server.decode_result
+
+    def concurrent_stop(data):
+        # Must be able to acquire the writer while decoding is in progress.
+        with closing(sqlite3.connect(server.db, timeout=0)) as db, db:
+            db.execute("UPDATE jobs SET state='stopping',deadline=0 WHERE id=?", (uid,))
+        return decode(data)
+
+    with patch.object(server, "decode_result", side_effect=concurrent_stop):
+        with check.assertRaises(server.HTTPException) as rejected:
+            server.finish(uid, payload, node=node)
+        check.assertEqual(rejected.exception.status_code, 409)
+    with closing(sqlite3.connect(server.db)) as db:
+        check.assertEqual(
+            db.execute("SELECT state,result,result_bytes FROM jobs").fetchone(),
+            ("cancelled", None, 0),
+        )
+
+
 class Migration(unittest.TestCase):
+    def test_deadline_during_result_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = test_env(
+                ORCHARD_ADMIN=secrets.token_hex(32),
+                ORCHARD_DB=str(Path(tmp) / "race.db"),
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import test_orchard; test_orchard.exercise_stale_result()",
+                ],
+                env=env,
+                check=True,
+            )
+
     def test_old_database(self):
         with tempfile.TemporaryDirectory() as d:
             db = str(Path(d) / "old.db")

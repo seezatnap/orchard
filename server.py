@@ -46,7 +46,7 @@ async def lifespan(app):
         threading.Thread(target=releases.monitor, args=(stop,), daemon=True).start()
     threading.Thread(
         target=control.maintain,
-        args=(transaction, stop, getattr(store, "days", 30)),
+        args=(transaction, stop, getattr(store, "days", 30), store.expire_local),
         daemon=True,
     ).start()
     if store.enabled:
@@ -394,6 +394,8 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "ready": "REAL DEFAULT 0",
         "grace": "INTEGER DEFAULT 0",
         "deadline": "REAL",
+        "result_backend": "TEXT",
+        "result_bytes": "INTEGER NOT NULL DEFAULT 0",
         "log_offset": "INTEGER DEFAULT 0",
         "log_bytes": "INTEGER DEFAULT 0",
         "parent": "TEXT",
@@ -406,6 +408,12 @@ with closing(sqlite3.connect(db)) as conn, conn:
     }.items():
         if name not in fields:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS result_sizes ON jobs(result_bytes) WHERE result_bytes>0"
+    )
+    conn.execute("""UPDATE jobs SET result_bytes=length(CAST(result AS BLOB))
+        WHERE result IS NOT NULL AND result_bytes=0""")
+    store.expire_local(conn, clock())
     if "replayable" not in fields:
         # Queued jobs still have their original inputs. Finished jobs may not.
         conn.execute(
@@ -2028,7 +2036,17 @@ def output(uid: str, who=reader):
                 code="no_output",
                 hint=f"Check GET {files} and the job log. Write results under $ORCHARD_OUTPUT.",
             )
-    return Response(base64.b64decode(r[0]), media_type="application/zip")
+    try:
+        with validation_slot():
+            raw = decode_result(r[0])
+    except (ValueError, TypeError):
+        return failure(
+            422,
+            "The saved inline output is not a valid ZIP.",
+            code="invalid_result",
+            hint="Check retained files or run the job again to regenerate outputs.",
+        )
+    return Response(raw, media_type="application/zip")
 
 
 class Cancel(Strict):
@@ -2280,7 +2298,7 @@ def poll(p: Poll, node=worker):
                 uid, lease = r["id"], secrets.token_hex(24)
                 changed.add(uid)
                 c.execute(
-                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=?,hold_lease=?,deadline=? WHERE id=?",
+                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=?,hold_lease=?,deadline=?,result_backend=? WHERE id=?",
                     (
                         node,
                         lease,
@@ -2288,6 +2306,7 @@ def poll(p: Poll, node=worker):
                         now,
                         p.hold_lease,
                         now + s["timeout"] + TRANSFER_SECONDS if untrusted else None,
+                        "r2" if store.enabled else "local",
                         uid,
                     ),
                 )
@@ -2387,18 +2406,71 @@ class Finish(Progress):
     code: int
     command_failed: bool = False
     phase: Literal["preparation", "execution", "infrastructure"] | None = None
-    result: str | None = Field(default=None, max_length=16777216)
+    result: str | None = Field(
+        default=None,
+        description="Only for a local result assignment. Strict base64 of a ZIP up to 12 MiB.",
+    )
+
+
+def decode_result(encoded):
+    if len(encoded) > 16777216:
+        raise ValueError("Encoded ZIP exceeds the inline limit")
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) > projects.INLINE_ARCHIVE or base64.b64encode(raw).decode() != encoded:
+        raise ValueError("Invalid base64 ZIP")
+    projects.inspect_project(io.BytesIO(raw), result_zip=True)
+    return raw
+
+
+def completion_lease(c, uid, node, lease):
+    if not c.execute(
+        "SELECT 1 FROM keys WHERE id=? AND role IN ('worker','untrusted_worker')",
+        (node,),
+    ).fetchone():
+        raise HTTPException(401)
+    row = c.execute(
+        "SELECT state,spec,attempt,started,result_backend FROM jobs WHERE id=? AND node=? AND lease=? AND ended IS NULL",
+        (uid, node, lease),
+    ).fetchone()
+    if not row:
+        raise HTTPException(409, "Inactive job lease")
+    return row
 
 
 @app.post("/finish/{uid}")
 def finish(uid: str, f: Finish, node=worker):
+    invalid = False
+    if f.result is not None:
+        with transaction() as (c, _):
+            before = completion_lease(c, uid, node, f.lease)
+            if before["result_backend"] != "local":
+                raise HTTPException(
+                    422,
+                    "Inline output requires a local result assignment. For R2 or a legacy lease, omit result and submit completion again.",
+                )
+        with validation_slot():
+            try:
+                decode_result(f.result)
+            except ValueError:
+                invalid = True
     with transaction(notify=(uid,)) as (c, now):
-        row = c.execute(
-            "SELECT state,spec,attempt,started FROM jobs WHERE id=? AND node=? AND lease=? AND ended IS NULL",
-            (uid, node, f.lease),
-        ).fetchone()
-        if not row:
-            raise HTTPException(409, "Inactive job lease")
+        row = completion_lease(c, uid, node, f.lease)
+        if f.result is not None:
+            if row["attempt"] != before["attempt"] or row["result_backend"] != "local":
+                raise HTTPException(409, "Assignment changed during result validation")
+            if invalid:
+                raise HTTPException(
+                    422,
+                    "Use strict base64 of a safe ZIP with up to 5,000 entries, 12 MiB compressed and 128 MiB expanded, or omit result.",
+                )
+            if (
+                store.local_budget
+                and store.local_usage(c) + len(f.result) > store.local_budget
+            ):
+                raise HTTPException(
+                    413,
+                    "Local result budget exceeded. Omit result or ask an administrator to increase the budget.",
+                )
         control.sample(c, uid, row["attempt"], f.metrics, now)
         spec = json.loads(row["spec"])
         if spec.get("untrusted"):
@@ -2456,13 +2528,13 @@ def finish(uid: str, f: Finish, node=worker):
             )
             c.execute(
                 """UPDATE jobs SET state='queued',memory_warning=NULL,attempt=attempt+1,ready=?,started=NULL,node=NULL,
-                        lease=NULL,expires=NULL,deadline=NULL,grace=0,log='',log_bytes=0,log_offset=0 WHERE id=?""",
+                        lease=NULL,expires=NULL,deadline=NULL,result_backend=NULL,grace=0,log='',log_bytes=0,log_offset=0 WHERE id=?""",
                 (now + delay, uid),
             )
             return {"ok": True, "retry_at": now + delay}
         count = c.execute(
             """UPDATE jobs SET state=CASE WHEN state='stopping' THEN 'cancelled' ELSE ? END,
-            ended=?,code=?,result=?,log=?,lease=NULL,memory_warning=NULL,
+            ended=?,code=?,result=?,result_bytes=?,log=?,lease=NULL,memory_warning=NULL,
             reason=CASE WHEN state='stopping' THEN 'Cancelled by request' ELSE ? END,
             failure=?,inputs_until=CASE WHEN ? AND NOT replayable THEN ? END,
             replayable=CASE WHEN ? THEN 1 ELSE replayable END,
@@ -2472,6 +2544,7 @@ def finish(uid: str, f: Finish, node=worker):
                 now,
                 f.code,
                 f.result,
+                len(f.result or ""),
                 f.log,
                 issue["message"] if issue else None,
                 json.dumps(issue) if issue else None,
