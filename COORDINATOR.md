@@ -53,6 +53,14 @@ The **Activity** tab shows recent server events, connected workers and running a
 
 Use **Jobs** for full history, filters, resource graphs and timestamped logs. Admins can configure signed completion notifications in **Jobs → Webhook**. See [Job management](JOBS.md) for access, retention and API examples. Upgrade both the coordinator and the worker app to 0.5 to enable all controls.
 
+## Reserve a worker for agents
+
+In the admin dashboard, open **Fleet → Choose agents** on the machine. **All agents** is the default for existing and new workers. Choose **Selected agents only**, check one or more Agent keys and select **Save access**. Use **Access keys** to create Agent keys first. Restore **All agents** to release the worker.
+
+Only checked keys can start jobs there, including retries. This excludes administrator and submitter jobs. Unpinned jobs can still run on other eligible workers. Orchard rejects new requests targeting a reserved worker without access and explains why. Already queued jobs pinned to it wait for access. Running attempts and uploads continue. Spin down, worker trust and GPU capacity rules still apply.
+
+Selections persist across restarts and follow key IDs. Replacing a key with another of the same name does not transfer access. If you revoke the last selected key, the worker stays reserved until you change the selection. Only the admin dashboard provides this control. A coordinator older than 0.6.27 cannot enforce reservations.
+
 ## Reserve capacity for GPU jobs
 
 In coordinator 0.6.18, sign in as an admin and choose **Fleet → Set GPU reserve** on a GPU worker. Enter CPU cores and host memory in GiB, then choose **Save reserve**. The coordinator stores these settings per worker ID across restarts. Existing workers need no software change. Both values default to zero. To disable a reserve, choose **Edit GPU reserve** and set both values to zero.

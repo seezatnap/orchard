@@ -44,6 +44,37 @@ async function tab(storage, status = 200) {
       await element("login").onsubmit({preventDefault(){}});
     }};
 }
+test("worker agent selection is admin-only and requires an explicit choice to reopen", async () => {
+  const {context, element} = await tab(new Map());
+  const k = {role:"worker", id:"abc", name:"GPU", agent_ids:[], agent_reserved:false, agent_allowed:true};
+  const fleet = {admin:true,keys:[k,{role:"agent",name:"A <B>",id:"a"},{role:"submit",name:"other",id:"b"}]};
+  assert.match(context.agentAccess(k,fleet), /All agents.*Choose agents/);
+  assert.equal(context.agentAccess(k,{admin:false}), "");
+  Object.assign(k,{agent_ids:["a"],agent_allowed:false,agent_reserved:true});
+  assert.match(context.agentAccess(k,fleet), /A &lt;B&gt;/);
+  assert.equal(context.agentAccess(k,{admin:false}), "<small>Reserved for other agents</small>");
+  vm.runInContext('data = '+JSON.stringify(fleet),context);
+  assert.match(context.targets(), /value="abc" disabled .*Reserved for other agents/);
+  assert.throws(() => context.confirmHost("abc",true,false),/reserved for other agents/);
+  element("modal").showModal = () => {};
+  element("modal").close = () => {};
+  element("allAgents").checked = false;
+  element("agentChoices").querySelectorAll = () => [];
+  const calls = [];
+  context.api = async (path,body) => calls.push([path,JSON.parse(JSON.stringify(body))]);
+  context.refresh = () => {};
+  await element("nodes").onclick({target:{dataset:{agents:"abc"}}});
+  assert.match(element("body").innerHTML, /checkbox" value="a" checked/);
+  assert.doesNotMatch(element("body").innerHTML, /value="b"/);
+  const form = element("agentAccess");
+  assert.equal(element("saveAgents").disabled,true);
+  await form.onsubmit({preventDefault(){}});
+  assert.deepEqual(calls,[]);
+  element("allAgents").checked = true;
+  form.onchange();
+  await form.onsubmit({preventDefault(){}});
+  assert.deepEqual(calls,[["/dashboard/workers/abc/agents",{previous:["a"],agent_ids:[]}]]);
+});
 test("worker dispatch shows counts and only admins can pause and resume one worker", async () => {
   const {context, element} = await tab(new Map());
   const k = {role:"worker",id:"abc",name:"mac",running_jobs:2,stopping_jobs:1,dispatch_paused:false};

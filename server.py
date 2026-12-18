@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import mistune
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -380,6 +381,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
     CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, digest TEXT UNIQUE, role TEXT, name TEXT, seen REAL, info TEXT);
     CREATE TABLE IF NOT EXISTS worker_updates(worker TEXT PRIMARY KEY, version TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, problem TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS worker_pauses(worker TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS worker_agents(worker TEXT, agent TEXT, PRIMARY KEY(worker,agent));
     CREATE TABLE IF NOT EXISTS gpu_reserves(worker TEXT PRIMARY KEY, cpu INTEGER NOT NULL, ram INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS untrusted_access(key_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, created REAL, spec TEXT, bundle TEXT, state TEXT, node TEXT, lease TEXT, expires REAL, log TEXT DEFAULT '', result TEXT, code INTEGER, started REAL, ended REAL);
@@ -785,6 +787,9 @@ def revoke(uid: str, who=admin, cancel_active: bool = False):
                 stop_attempts(c, now, 0, owned, (uid,))
         c.execute("DELETE FROM worker_updates WHERE worker=?", (uid,))
         c.execute("DELETE FROM worker_pauses WHERE worker=?", (uid,))
+        # Retain revoked agent IDs until explicitly edited. Revoking the last
+        # selected key must never silently open a machine to everyone.
+        c.execute("DELETE FROM worker_agents WHERE worker=?", (uid,))
         c.execute("DELETE FROM gpu_reserves WHERE worker=?", (uid,))
         c.execute("DELETE FROM untrusted_access WHERE key_id=?", (uid,))
         c.execute(
@@ -890,6 +895,74 @@ def cancel_update(uid: str, who=admin):
             (uid,),
         ).rowcount:
             raise HTTPException(409, "There is no cancellable update. Refresh Fleet.")
+    return {"ok": True}
+
+
+# A dashboard visit is separate from ordinary bearer API access. This marker
+# never grants privileges. Every change also requires the administrator key.
+dashboard_marker = secrets.token_urlsafe(32)
+
+
+def dashboard_request(req):
+    site = req.headers.get("sec-fetch-site")
+    if site:
+        return site == "same-origin"
+    # Some browsers omit Fetch Metadata on plain HTTP.
+    try:
+        return urlsplit(req.headers.get("referer", "")).netloc == req.headers["host"]
+    except (ValueError, KeyError):
+        return False
+
+
+def selected_agents(c, worker):
+    return [
+        r[0]
+        for r in c.execute(
+            "SELECT agent FROM worker_agents WHERE worker=? ORDER BY agent", (worker,)
+        )
+    ]
+
+
+class WorkerAgents(Strict):
+    previous: list[str]
+    agent_ids: list[str]
+
+
+@app.post("/dashboard/workers/{uid}/agents", include_in_schema=False)
+def set_worker_agents(uid: str, change: WorkerAgents, req: Request, who=admin):
+    if (
+        not dashboard_request(req)
+        or req.cookies.get("orchard_dashboard") != dashboard_marker
+    ):
+        raise HTTPException(
+            403, "Open Fleet in the admin dashboard and refresh before choosing agents."
+        )
+    with transaction(notify=None) as (c, _):
+        if not c.execute(
+            "SELECT 1 FROM keys WHERE id=? AND role IN ('worker','untrusted_worker')",
+            (uid,),
+        ).fetchone():
+            raise HTTPException(404, "Worker removed. Refresh Fleet.")
+        if sorted(change.previous) != selected_agents(c, uid):
+            raise HTTPException(
+                409, "This selection changed. Reopen the worker's agent settings."
+            )
+        ids = set(change.agent_ids)
+        if ids and (
+            len(ids) != len(change.agent_ids)
+            or not ids.issubset(
+                r[0] for r in c.execute("SELECT id FROM keys WHERE role='agent'")
+            )
+        ):
+            raise HTTPException(
+                422,
+                "Choose active Agent keys. Reopen the worker's agent settings to refresh the list.",
+            )
+        c.execute("DELETE FROM worker_agents WHERE worker=?", (uid,))
+        c.executemany(
+            "INSERT INTO worker_agents(worker,agent) VALUES(?,?)",
+            [(uid, agent) for agent in ids],
+        )
     return {"ok": True}
 
 
@@ -1083,6 +1156,14 @@ def check_route(c, spec, who):
     ).fetchone()
     if not row:
         raise HTTPException(422, "Unknown worker. Choose a different worker.")
+    agents = selected_agents(c, target)
+    if agents and who not in agents:
+        raise RoutingError(
+            "worker_reserved",
+            "This worker is reserved for other agents.",
+            "Choose another worker, omit the target, or ask an administrator to select your Agent key in Fleet.",
+            status=403,
+        )
     if row["role"] == "worker":
         return False
     if spec.get("sensitive", True) or spec.get("restricted"):
@@ -1524,7 +1605,13 @@ def workers(c, now):
         k["gpu_hold"] = remaining_hold(
             k["gpu_reserve"], k.get("cpu", 0), k.get("ram", 0), k.get("gpu")
         )
+        k["agent_ids"] = []
         nodes[k["id"]] = k
+    for row in c.execute(
+        "SELECT worker,agent FROM worker_agents ORDER BY worker,agent"
+    ):
+        if row["worker"] in nodes:
+            nodes[row["worker"]]["agent_ids"].append(row["agent"])
     for r in c.execute(
         "SELECT node,spec,state,hold_lease,expires FROM jobs WHERE ended IS NULL AND node IS NOT NULL"
     ):
@@ -1590,6 +1677,10 @@ def waiting(j, nodes, now):
         pool = [n for n in pool if not n["untrusted"]]
         if not pool:
             return "No trusted workers. Any worker only selects trusted machines."
+    owner = j.get("agent", {}).get("id")
+    pool = [n for n in pool if not n["agent_ids"] or owner in n["agent_ids"]]
+    if not pool:
+        return "Reserved for other agents. Choose another worker or ask an admin to change agent access in Fleet."
     candidates = [n for n in pool if n["online"]]
     if not candidates:
         if len(pool) == 1 and pool[0]["seen"]:
@@ -1670,6 +1761,8 @@ def waiting(j, nodes, now):
 
 @app.get("/fleet")
 def fleet(
+    req: Request,
+    response: Response,
     who=reader,
     compact: bool = Query(
         False,
@@ -1703,6 +1796,25 @@ def fleet(
         ]
         if not compact:
             describe_queue(c, now, jobs, nodes)
+        for node in nodes.values():
+            agents = node["agent_ids"]
+            node["agent_reserved"] = bool(agents)
+            node["agent_allowed"] = not agents or who in agents
+            if who != "admin":
+                del node["agent_ids"]
+        if (
+            who == "admin"
+            and compact
+            and dashboard_request(req)
+            and req.cookies.get("orchard_dashboard") != dashboard_marker
+        ):
+            response.set_cookie(
+                "orchard_dashboard",
+                dashboard_marker,
+                httponly=True,
+                samesite="strict",
+                secure=req.url.scheme == "https",
+            )
         draining = dispatch_paused()
         return {
             "storage": store.summary(c),
@@ -2294,12 +2406,16 @@ def poll(p: Poll, node=worker):
             and ram > 0
             and (not store.enabled or p.r2)
         ):
+            agents = set(selected_agents(c, node))
             changed.update(r[0] for r in cancel_pending(c, now, REVOKED_OWNER))
             for r in c.execute(
                 "SELECT id,spec,attempt" + DISPATCH_ORDER,
                 (now,),
             ):
                 s = json.loads(r["spec"])
+                # Reservations apply to every new lease, including automatic retries.
+                if agents and s.get("agent", {}).get("id") not in agents:
+                    continue
                 # Repeat at lease time, under the same write lock as key revocation.
                 if untrusted and (
                     s.get("untrusted") is not True

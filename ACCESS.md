@@ -25,6 +25,10 @@ The coordinator schedules jobs and serves the dashboard. The separate Orchard ap
 
 Sign in with the admin key from **Copy key** in the coordinator app. In the dashboard, choose **Access keys** to issue a viewer, agent or submitter key. For a worker key, use **Fleet → Add worker**. Copy the new key when it appears. The coordinator stores a digest of issued keys and cannot display them again.
 
+## Choose which agents can use a worker
+
+Open **Fleet → Choose agents** as administrator. Leave **All agents** selected for normal scheduling or reserve this worker for [specific Agent keys](COORDINATOR.md#reserve-a-worker-for-agents). Reservations govern which jobs can start on the worker. Fleet readers retain their existing access to logs, details and results.
+
 ## Connect a worker
 
 1. Open **Orchard.app** on a trusted Mac. For a source build, follow [First run from Terminal](OPERATIONS.md#first-run-from-terminal).

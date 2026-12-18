@@ -215,6 +215,58 @@ function workerDispatch(k, admin) {
   return '<div class="row workerDispatch"><strong>' + esc(status) + "</strong>" +
     action + "</div>" + (note ? "<small>" + note + "</small>" : "");
 }
+function agentAccess(k, fleet) {
+  if (typeof k.agent_reserved !== "boolean") return "";
+  if (!fleet.admin) return k.agent_reserved
+    ? "<small>" + (k.agent_allowed ? "Reserved for your agent" : "Reserved for other agents") + "</small>"
+    : "";
+  const selected = fleet.keys.filter(a => a.role === "agent" && k.agent_ids.includes(a.id));
+  const label = !k.agent_reserved ? "All agents" : !selected.length ? "No active agents" :
+    selected.length > 2 ? selected.length + " selected agents" : selected.map(a => a.name).join(", ");
+  return '<div class="row agentAccess"><small>' + esc(label) +
+    '</small><button class="reserve" data-agents="' + esc(k.id) + '">Choose agents</button></div>';
+}
+function editAgents(k) {
+  const agents = data.keys.filter(a => a.role === "agent")
+    .sort((a,b) => a.name.localeCompare(b.name));
+  const revoked = k.agent_ids.filter(id => !agents.some(a => a.id === id)).length;
+  show("Agent access · " + k.name,
+    '<form id="agentAccess"><p>Running jobs will finish. Jobs pinned to this worker will wait if they lose access.</p>' +
+    '<label class="check"><input type="radio" name="access" id="allAgents"' +
+    (k.agent_reserved ? "" : " checked") + '> All agents</label>' +
+    '<label class="check"><input type="radio" name="access" id="someAgents"' +
+    (k.agent_reserved ? " checked" : "") + '> Selected agents only</label>' +
+    '<div id="agentChoices"><small>Only jobs from checked Agent keys can start here. This excludes admin and submitter jobs. Existing trust rules still apply.</small>' +
+    (revoked ? '<p class="overrun">Revoked keys have lost access. Saving removes them from this selection.</p>' : "") +
+    (agents.length ? agents.map(a =>
+      '<label class="check"><input type="checkbox" value="' + esc(a.id) + '"' +
+      (k.agent_ids.includes(a.id) ? " checked" : "") + '><span>' + esc(a.name) +
+      '</span><code>' + esc(a.id) + "</code></label>").join("") :
+      "<p>Create an Agent key in Access keys to reserve this worker.</p>") +
+    '</div><button class="primary" id="saveAgents">Save access</button></form>');
+  const form = $("agentAccess"), choices = $("agentChoices"), save = $("saveAgents");
+  const selection = () => $("allAgents").checked ? [] :
+    Array.from(choices.querySelectorAll("input:checked"), input => input.value);
+  form.onchange = () => {
+    choices.hidden = $("allAgents").checked;
+    save.disabled = !choices.hidden && !selection().length;
+  };
+  form.onchange();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const agent_ids = selection();
+    if (!$("allAgents").checked && !agent_ids.length) return;
+    save.disabled = true;
+    try {
+      await api("/dashboard/workers/" + k.id + "/agents", {previous:k.agent_ids, agent_ids});
+      if ($("agentAccess") === form) $("modal").close();
+      refresh();
+    } finally {
+      if ($("agentAccess") === form) form.onchange();
+    }
+  };
+}
 function reserveCard(k, admin) {
   const r = k.gpu_reserve;
   if (!r || (!k.gpu && !r.cpu && !r.ram)) return "";
@@ -352,9 +404,10 @@ $("updateCoordinator").onclick = () => changeCoordinator(false);
 $("cancelCoordinator").onclick = () => changeCoordinator(true);
 $("nodes").onclick = async (e) => {
   if (!data.admin) return;
-  const {reserve, update, dispatch, action} = e.target.dataset;
-  const k = nodes().find((node) => node.id === (reserve || update || dispatch));
+  const {reserve, update, dispatch, action, agents} = e.target.dataset;
+  const k = nodes().find((node) => node.id === (reserve || update || dispatch || agents));
   if (!k) return;
+  if (agents) return editAgents(k);
   if (dispatch) {
     const paused = action === "pause";
     if (paused && !confirm("Spin down " + k.name + "? It will stay connected and finish its jobs and uploads. Jobs pinned to it will wait until you resume it.")) return;
@@ -497,7 +550,7 @@ function render() {
             : "CPU only") +
           '</span><span class="push">' +
           (k.seen ? "Seen " + duration(data.now - k.seen) + " ago" : "") +
-          "</span></div>" + workerDispatch(k, data.admin) + workerRelease(k, data) + reserveCard(k, data.admin) + "</div>"
+          "</span></div>" + workerDispatch(k, data.admin) + agentAccess(k, data) + workerRelease(k, data) + reserveCard(k, data.admin) + "</div>"
         );
       })
       .join("") ||
@@ -790,10 +843,11 @@ function targets(target, allowExternal = data.allow_untrusted) {
           '<option value="' +
           k.id +
           '" ' +
-          (k.untrusted && !allowExternal ? "disabled " : "") +
+          (k.agent_allowed === false || (k.untrusted && !allowExternal) ? "disabled " : "") +
           (k.id === target ? "selected" : "") +
           ">" +
           esc(k.name) +
+          (k.agent_allowed === false ? " · Reserved for other agents" : "") +
           (k.untrusted ? " · Untrusted" : "") +
           (workerPlatform(k) ? " · " + esc(workerPlatform(k)) : "") +
           (k.restricted ? " · Restricted offline" : "") +
@@ -806,6 +860,7 @@ function targets(target, allowExternal = data.allow_untrusted) {
 }
 function confirmHost(id, sensitive, restricted) {
   const host = nodes().find((n) => n.id === id);
+  if (host?.agent_allowed === false) throw Error("This worker is reserved for other agents. Choose another machine.");
   if (!host?.untrusted) return true;
   if (sensitive || restricted || !data.allow_untrusted)
     throw Error("Choose a trusted worker. Only authorized, non-sensitive native jobs may use untrusted hosts.");
@@ -855,8 +910,9 @@ function newJob() {
     if (!data.worker_trust) return;
     const blocked = $("sensitive").checked || $("restricted").checked || !data.allow_untrusted;
     for (const option of $("target").options) {
-      if (nodes().some(n => n.id === option.value && n.untrusted)) {
-        option.disabled = blocked;
+      const node = nodes().find(n => n.id === option.value);
+      if (node?.untrusted) {
+        option.disabled = blocked || node.agent_allowed === false;
         if (blocked && option.selected) $("target").value = "";
       }
     }

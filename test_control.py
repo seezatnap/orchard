@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.request import Request, urlopen
 
 from orchard import AsyncClient, Client, Job, OrchardError
 from test_orchard import Coordinator
@@ -13,6 +14,108 @@ from worker import serve
 
 
 class Controls(Coordinator):
+    def choose_agents(self, worker, ids, previous=(), client=None, site="same-origin"):
+        headers = {
+            "Authorization": "Bearer " + self.admin.key,
+            "Sec-Fetch-Site": "same-origin",
+        }
+        with urlopen(
+            Request(self.url + "/fleet?compact=true", headers=headers)
+        ) as response:
+            headers["Cookie"] = response.headers["Set-Cookie"].split(";")[0]
+        headers.update(
+            {
+                "Content-Type": "application/json",
+                "Sec-Fetch-Site": site,
+                "Authorization": "Bearer " + (client or self.admin).key,
+            }
+        )
+        body = json.dumps({"previous": previous, "agent_ids": ids}).encode()
+        with urlopen(
+            Request(self.url + f"/dashboard/workers/{worker}/agents", body, headers)
+        ) as response:
+            self.assertEqual(json.load(response), {"ok": True})
+
+    def test_dashboard_agent_settings(self):
+        node = self.admin.fleet()["keys"][0]
+        self.assertFalse(node["agent_reserved"])
+        worker = node["id"]
+        a = self.issue("agent")
+        aid = a.fleet()["key_id"]
+        path = f"/dashboard/workers/{worker}/agents"
+        self.assertFalse(
+            any("/dashboard/" in p for p in self.admin.call("/openapi.json")["paths"])
+        )
+        self.rejected(403, self.admin.call, path, {"previous": [], "agent_ids": [aid]})
+        self.rejected(403, self.choose_agents, worker, [aid], site="cross-site")
+        for key in (self.user, a, self.worker, self.issue("viewer")):
+            self.rejected(403, self.choose_agents, worker, [aid], client=key)
+        self.rejected(404, self.choose_agents, aid, [aid])
+        self.choose_agents(worker, [aid])
+        self.rejected(409, self.choose_agents, worker, [])
+        for other in (worker, aid, "admin", "missing", self.user.fleet()["key_id"]):
+            self.rejected(422, self.choose_agents, worker, [aid, other], [aid])
+        self.restart()
+        for client, allowed in ((self.admin, False), (a, True), (self.user, False)):
+            for compact in (True, False):
+                k = client.fleet(compact=compact)["keys"][0]
+                self.assertTrue(k["agent_reserved"])
+                self.assertEqual(k["agent_allowed"], allowed)
+                self.assertEqual(
+                    k.get("agent_ids"), [aid] if client == self.admin else None
+                )
+        self.admin.call("/keys/" + aid, method="DELETE")
+        replacement = self.issue("agent")
+        self.rejected(403, replacement.run, "true", target=worker)
+        self.rejected(422, self.choose_agents, worker, [aid], [aid])
+        self.choose_agents(worker, [], [aid])
+        replacement.run("true", target=worker)
+
+    def test_agent_dispatch(self):
+        p = {"host": "cpu", "cpu": 8, "ram": 16, "active": {}, "observations": True}
+        target = self.admin.fleet()["keys"][0]["id"]
+        a, b, c = [self.issue("agent") for _ in range(3)]
+        ids = [client.fleet()["key_id"] for client in (a, b)]
+        running = c.run("true", target=target, retries=1, backoff=1)
+        lease = self.worker.call("/poll", p)["job"]["lease"]
+        pinned = c.run("true", target=target, priority=2)
+        free = c.run("true")
+        self.choose_agents(target, ids)
+        self.assertIn(
+            running, self.worker.call("/renew", {"active": {running: lease}})["keep"]
+        )
+        for job in (pinned, free):
+            self.assertIn("Reserved for other agents", c.status(job)["waiting"])
+        for client in (self.admin, c, self.user):
+            self.rejected(403, client.run, "true", target=target)
+        self.worker.call(
+            "/finish/" + running,
+            {"code": 1, "log": "", "command_failed": True, "lease": lease},
+        )
+        self.set_clock(int(time.time()) + 10)
+        self.assertIn("Reserved for other agents", c.status(running)["waiting"])
+        for client, destination in ((a, ""), (b, target)):
+            job = client.run("true", target=destination)
+            assignment = self.worker.call("/poll", p)["job"]
+            self.assertEqual(assignment["id"], job)
+            self.worker.call(
+                "/finish/" + job, {"code": 0, "log": "", "lease": assignment["lease"]}
+            )
+            self.rejected(403, self.admin.retry, job, target=target)
+        self.assertIsNone(self.worker.call("/poll", p)["job"])
+        self.assertEqual(self.issue("worker").call("/poll", p)["job"]["id"], free)
+        self.choose_agents(target, [], ids)
+        self.assertEqual(self.worker.call("/poll", p)["job"]["id"], pinned)
+
+    def test_agent_selection_preserves_trust(self):
+        external = self.admin.call(
+            "/keys", {"role": "worker", "untrusted": True, "name": "external"}
+        )["id"]
+        agent = self.issue("agent")
+        self.choose_agents(external, [agent.fleet()["key_id"]])
+        self.rejected(422, agent.run, "true", target=external)
+        self.rejected(403, agent.run, "true", target=external, sensitive=False)
+
     def test_revocation_blocks_future_starts(self):
         target = self.admin.fleet()["keys"][0]["id"]
         remote = self.admin.call(
