@@ -97,6 +97,19 @@ class Engine(unittest.TestCase):
             self.assertEqual(json.load(res)["coordinator_update"], {"state": "idle"})
         self.stop(proc)
 
+    def test_local_result_policy(self):
+        proc, msg = self.start(localBudgetMiB="64", localDays="14")
+        self.assertEqual(msg["kind"], "ready", msg)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.config['port']}/storage",
+            headers={"Authorization": "Bearer " + self.config["admin"]},
+        )
+        with urllib.request.urlopen(request, timeout=3) as res:
+            storage = json.load(res)
+        self.assertEqual(storage["local_result_budget_bytes"], 64 * 1024**2)
+        self.assertEqual(storage["local_result_days"], 14)
+        self.stop(proc)
+
     def test_lifecycle(self):
         proc, msg = self.start()
         self.assertEqual(msg["kind"], "ready", msg)
@@ -287,14 +300,14 @@ class Engine(unittest.TestCase):
             try:
                 print(
                     json.dumps(
-                        dict(
-                            key=key["key"],
-                            url=url,
-                            cpu=1,
-                            ram=1,
-                            gpu=False,
-                            host="handoff",
-                        )
+                        {
+                            "key": key["key"],
+                            "url": url,
+                            "cpu": 1,
+                            "ram": 1,
+                            "gpu": False,
+                            "host": "handoff",
+                        }
                     ),
                     file=runner.stdin,
                     flush=True,

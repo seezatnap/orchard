@@ -111,6 +111,12 @@ def main():
     database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["ORCHARD_DB"] = str(database)
     os.environ["ORCHARD_ADMIN"] = cfg["admin"]
+    budget = int(cfg.get("localBudgetMiB", "0"))
+    days = int(cfg.get("localDays", "0"))
+    if not (0 <= budget <= 10**9 and 0 <= days <= 10**9):
+        raise ValueError("Invalid local result budget or retention period.")
+    os.environ["ORCHARD_LOCAL_RESULT_BUDGET_BYTES"] = str(budget * 1024**2)
+    os.environ["ORCHARD_LOCAL_RESULT_DAYS"] = str(days)
     network = cfg["access"] == "https"
     host = "0.0.0.0" if network else "127.0.0.1"
     with (

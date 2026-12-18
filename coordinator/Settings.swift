@@ -26,6 +26,18 @@ struct Settings: Codable, Equatable {
   var budgetGB = "1000"
   var days = "30"
 
+  // Existing Keychain records omit these optional fields.
+  private var savedLocalBudgetMiB: String?
+  private var savedLocalDays: String?
+  var localBudgetMiB: String {
+    get { savedLocalBudgetMiB ?? "0" }
+    set { savedLocalBudgetMiB = newValue }
+  }
+  var localDays: String {
+    get { savedLocalDays ?? "0" }
+    set { savedLocalDays = newValue }
+  }
+
   static func newKey() -> String {
     var rng = SystemRandomNumberGenerator()
     return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }
@@ -82,6 +94,9 @@ struct Settings: Codable, Equatable {
     return nil
   }
   var storageProblem: String? {
+    guard [localBudgetMiB, localDays].allSatisfy({
+      (0...1_000_000_000).contains(Int($0) ?? -1)
+    }) else { return "Use whole numbers from 0 to 1,000,000,000 for local storage limits." }
     if !useR2 { return nil }
     if endpoint.isEmpty
       && account.range(of: #"^[a-fA-F0-9]{32}$"#, options: .regularExpression) == nil
@@ -116,6 +131,8 @@ struct Settings: Codable, Equatable {
       fields["managedUpdates"] = true
       fields["updateFailure"] = updateFailure
       fields["database"] = database
+      fields["localBudgetMiB"] = localBudgetMiB
+      fields["localDays"] = localDays
       fields["admin"] = admin
       fields["port"] = port
       fields["access"] = network ? "https" : "local"

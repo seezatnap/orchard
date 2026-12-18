@@ -218,15 +218,17 @@ struct CoordinatorView: View {
             "Changing retention also affects existing unpinned files. Expired files are deleted automatically."
           )
         }.disabled(!controller.idle)
-      } else {
-        Section {
-          Label("Local artifacts", systemImage: "archivebox").font(.headline)
-          Text(
-            "Local results are stored as ZIPs up to 12 MiB each. Choose Cloudflare R2 to keep larger files in a private bucket and manage their retention."
-          )
-          .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
       }
+      Section {
+        TextField("Storage budget (MiB)", text: config.localBudgetMiB)
+        TextField("Retention (days)", text: config.localDays)
+      } header: {
+        Label("Local results", systemImage: "archivebox")
+      } footer: {
+        Text(
+          "Local ZIPs can be up to 12 MiB each. The budget counts encoded results in SQLite. Zero means no limit. A positive retention period automatically deletes older local results, including existing ones, even when R2 is enabled."
+        )
+      }.disabled(!controller.idle)
     }.formStyle(.grouped).disabled(controller.locked)
   }
   private var activity: some View {
