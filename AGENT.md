@@ -19,7 +19,7 @@ Run `python3 orchard-agent.pyz resources --json` to see workers and their IDs. A
 
 With 0.6.11, check [worker availability](HTTP.md#fleet-availability) and `availability_reason`. A draining worker finishes current work and stops accepting new jobs. A disconnected worker confirmed that drain. An offline worker missed heartbeats and may need attention. Check the worker before restarting any jobs.
 
-The 0.6.10 agent briefly retries HTTP 502, 503 and 504 on the [fleet read](HTTP.md#fleet-availability). If the gateway still fails without a structured Orchard error, look for `error.code=fleet_unavailable` and `error.status`. Check the coordinator and proxy before retrying. A gateway error alone does not establish that a worker is offline.
+The 0.6.23 agent requests a compact [fleet snapshot](HTTP.md#fleet-availability) and retries HTTP 500, 502, 503 and 504 or interrupted reads up to twice. If the gateway still fails without a structured Orchard error, look for `error.code=fleet_unavailable` and `error.status`. Check the coordinator and proxy before retrying. A failed fleet read alone cannot establish that a worker is offline. Compare `coordinator_version` and each `worker_version` to check installed versions. The `release` field reports what is available. Both the coordinator and worker need 0.6.22 or newer for [independent lease renewal](HTTP.md#project-transfers-and-heartbeats). A fleet read never renews a job lease.
 
 ## Give each agent an identity
 

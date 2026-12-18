@@ -487,7 +487,7 @@ def execute(a, tmp):
                 raise
         return {"id": issued["id"], "name": a.name, "key_file": str(a.out)}
     if action == "resources":
-        fleet = c.call("/fleet")
+        fleet = c.fleet(compact=True)
         return {
             "coordinator_version": fleet.get("coordinator_version"),
             "release": fleet.get("release"),

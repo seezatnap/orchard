@@ -24,6 +24,7 @@ import transfers
 
 RAM_HELP = "Scheduling reservation in GiB. Orchard warns on excess usage and leaves the job running."
 FLEET_RETRY_DELAYS = (0.5, 1.5)
+TRANSIENT_HTTP = (500, 502, 503, 504)
 JOB_READ_DELAYS = (0.5, 1.5, 3.0)
 TRANSIENT_READ_ERRORS = (
     ConnectionError,
@@ -33,14 +34,12 @@ TRANSIENT_READ_ERRORS = (
 )
 
 
-def retry_job_read(exc, delays):
+def retry_read(exc, delays):
     delay = next(delays, None)
     if delay is None:
         return False
     if isinstance(exc, urllib.error.HTTPError):
-        if exc.code not in (500, 502, 503, 504) or (exc.headers or {}).get(
-            "Retry-After"
-        ):
+        if exc.code not in TRANSIENT_HTTP or (exc.headers or {}).get("Retry-After"):
             return False
         exc.close()
     time.sleep(delay)
@@ -132,22 +131,6 @@ class Client:
         self.key = key or os.environ["ORCHARD_KEY"]
         self.http = urllib.request.build_opener(NoRedirect)
 
-    def _open(self, req, timeout):
-        # /poll can lease a job, and submissions may have succeeded before a
-        # gateway failed. Limit retries here to the read-only fleet snapshot.
-        fleet = req.get_method() == "GET" and req.full_url == self.url + "/fleet"
-        delays = iter(FLEET_RETRY_DELAYS)
-        while True:
-            try:
-                return self.http.open(req, timeout=timeout)
-            except urllib.error.HTTPError as exc:
-                transient = fleet and exc.code in (502, 503, 504)
-                delay = next(delays, None) if transient else None
-                if delay is None or (exc.headers or {}).get("Retry-After"):
-                    raise OrchardError(exc, fleet_unavailable=transient) from exc
-                exc.close()
-                time.sleep(delay)
-
     def call(self, path, data=None, raw=False, method=None):
         req = urllib.request.Request(
             self.url + path,
@@ -155,17 +138,32 @@ class Client:
             {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"},
             method=method,
         )
-        with self._open(
-            req,
-            timeout=None
-            if path.partition("?")[0].endswith("/wait")
+        route = path.partition("?")[0]
+        timeout = (
+            None
+            if route.endswith("/wait")
             else 1800
             if path == "/jobs" or path.endswith(("/retry", "/complete"))
             else 90
             if path.endswith(("/uploads", "/sources"))
-            else 15,
-        ) as r:
-            return r.read() if raw else json.load(r)
+            else 15
+        )
+        # A poll can assign work even if the reply never arrives. Only fleet
+        # snapshots get automatic retries here, including interrupted bodies.
+        fleet = route == "/fleet" and req.get_method() == "GET" and data is None
+        delays = iter(FLEET_RETRY_DELAYS)
+        while True:
+            try:
+                with self.http.open(req, timeout=timeout) as r:
+                    return r.read() if raw else json.load(r)
+            except TRANSIENT_READ_ERRORS as exc:
+                if fleet and retry_read(exc, delays):
+                    continue
+                if isinstance(exc, urllib.error.HTTPError):
+                    raise OrchardError(
+                        exc, fleet_unavailable=fleet and exc.code in TRANSIENT_HTTP
+                    ) from exc
+                raise
 
     def run(
         self,
@@ -313,8 +311,8 @@ class Client:
             },
         )
 
-    def fleet(self):
-        return self.call("/fleet")
+    def fleet(self, *, compact=False):
+        return self.call("/fleet?compact=true" if compact else "/fleet")
 
     def _job_read(self, path):
         # Retry the complete GET, including socket errors reading the body.
@@ -325,7 +323,7 @@ class Client:
             try:
                 return self.call(path)
             except TRANSIENT_READ_ERRORS as exc:
-                if not retry_job_read(exc, delays):
+                if not retry_read(exc, delays):
                     raise
 
     def status(self, uid):
@@ -458,7 +456,7 @@ class Client:
                 yield from self._wait_stream(uid)
                 return
             except TRANSIENT_READ_ERRORS as exc:
-                if retry_job_read(exc, delays):
+                if retry_read(exc, delays):
                     continue
                 if isinstance(exc, urllib.error.HTTPError):
                     raise
@@ -736,7 +734,9 @@ def main():
         "--jobs", action="store_true", help="List unfinished and recent jobs"
     )
     action.add_argument(
-        "--machines", action="store_true", help="Show Mac reservations and availability"
+        "--machines",
+        action="store_true",
+        help="Show worker reservations and availability",
     )
     action.add_argument(
         "--wait", metavar="ID", help="Wait for a job and return final detail"
@@ -858,7 +858,7 @@ def main():
         p.error("--keep-project requires --project")
     client = Client()
     if args.jobs or args.machines:
-        fleet = client.fleet()
+        fleet = client.fleet(compact=not args.jobs)
         rows = (
             fleet["jobs"]
             if args.jobs

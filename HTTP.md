@@ -4,7 +4,7 @@
 
 GET /fleet returns coordinator_version, release (latest stable version, digest and check time if known), draining and pending_uploads. Worker entries include the last worker_version, managed_updates support and update state. Older workers can report an empty version. Poll clients must wait for worker_versions before sending those fields.
 
-- POST /workers/{uid}/update with `{"version":"0.6.22"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
+- POST /workers/{uid}/update with `{"version":"0.6.23"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
 - DELETE /workers/{uid}/update cancels a queued or draining update or clears a failure. It returns 409 once installation has begun.
 - POST /maintenance with `{"drain":true}` stops new leases across the fleet. Running work continues. Send `{"drain":false}` to resume. This admin setting clears when the coordinator restarts.
 
@@ -55,9 +55,9 @@ On 0.6.11, worker records in `GET /fleet` include `availability`, a human-readab
 
 `online` remains true during pause and drain. Workers send the optional `drain` field on `POST /poll` only after a response advertises `drain_status: true`. A final paused poll with `drain: "disconnected"` marks the worker disconnected immediately. The next ordinary poll restores its connected state. If a worker cannot send that last poll, the heartbeat can expire. The coordinator cannot infer the cause or promise a reconnect time. Older workers can still pause and time out.
 
-`GET /fleet` reads the coordinator’s database. A worker can be offline or awaiting its first poll and still appear in a successful snapshot. An empty fleet is also valid. If the request returns HTTP 502, 503 or 504, check the coordinator and any proxy in front of it. Compare the dashboard on the coordinator’s own machine with the remote address. If only the remote address fails, check that the proxy points to the running server and port.
+`GET /fleet` reads the coordinator’s database. A worker can be offline or awaiting its first poll and still appear in a successful snapshot. An empty fleet is also valid. If the request returns HTTP 500, 502, 503 or 504, check the coordinator and any proxy in front of it. Compare the dashboard on the coordinator’s own machine with the remote address. If only the remote address fails, check that the proxy points to the running server and port.
 
-The 0.6.10 Python client and dashboard retry this read twice, after 0.5 and 1.5 seconds. A response with `Retry-After` ends these immediate retries. For custom clients, respect that header. Avoid replaying `POST /jobs` or `POST /poll` after a gateway error. The first request may already have created or leased a job. Check job history before submitting again.
+The 0.6.23 Python client retries the full or compact fleet read twice after HTTP 500, 502, 503 or 504, connection failures, timeouts or incomplete reads. Delays are 0.5 and 1.5 seconds. Use `client.fleet(compact=True)` for worker discovery. The 0.6.22 dashboard uses delays of 0.35 and 0.9 seconds. A response with `Retry-After` ends these immediate retries. For custom clients, respect that header. Avoid replaying `POST /jobs` or `POST /poll` after a gateway error. The first request may already have created or leased a job. Check job history before submitting again.
 
 ## Submit a job
 

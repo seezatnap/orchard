@@ -22,8 +22,8 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 <key>CFBundleName</key><string>Orchard</string>
 <key>CFBundleIdentifier</key><string>dev.orchard.runner</string>
 <key>CFBundleIconFile</key><string>Orchard</string>
-<key>CFBundleVersion</key><string>29</string>
-<key>CFBundleShortVersionString</key><string>0.6.22</string>
+<key>CFBundleVersion</key><string>30</string>
+<key>CFBundleShortVersionString</key><string>0.6.23</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>

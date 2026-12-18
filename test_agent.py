@@ -100,11 +100,61 @@ class FleetRecovery(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
 
     @patch("orchard.time.sleep")
+    def test_compact_fleet_recovers_from_500_and_incomplete_body(self, sleep):
+        class Broken(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"{")
+
+        broken = Broken()
+        with patch.object(
+            self.client.http,
+            "open",
+            side_effect=[
+                self.failure(500, b"Internal Server Error"),
+                broken,
+                io.BytesIO(b'{"keys":[]}'),
+            ],
+        ) as request:
+            self.assertEqual(self.client.fleet(compact=True), {"keys": []})
+        self.assertTrue(broken.closed)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.5, 1.5])
+        self.assertEqual(
+            [c.args[0].selector for c in request.call_args_list],
+            ["/fleet?compact=true"] * 3,
+        )
+
+    @patch("orchard.time.sleep")
+    def test_persistent_fleet_500_and_retry_after(self, sleep):
+        for headers, attempts in [({}, 3), ({"Retry-After": "15"}, 1)]:
+            with (
+                patch.object(
+                    self.client.http,
+                    "open",
+                    side_effect=[
+                        self.failure(500, b"Internal Server Error", headers)
+                        for _ in range(attempts)
+                    ],
+                ) as request,
+                self.assertRaises(OrchardError) as caught,
+            ):
+                self.client.fleet()
+            with caught.exception as error:
+                self.assertEqual(error.kind, "fleet_unavailable")
+                self.assertEqual(error.problem["status"], 500)
+                self.assertEqual(error.problem["phase"], "infrastructure")
+                self.assertIn("proxy", error.hint)
+            self.assertEqual(request.call_count, attempts)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("orchard.time.sleep")
     def test_non_retryable_errors(self, sleep):
         for path, data, status in [
             ("/fleet", None, 401),
             ("/fleet", None, 403),
-            ("/fleet", None, 500),
+            ("/fleet?compact=true", None, 401),
+            ("/fleet", {}, 500),
+            ("/poll", {}, 500),
+            ("/jobs", {}, 500),
             ("/poll", {}, 502),
             ("/jobs", {}, 503),
             ("/fleet", {}, 504),
