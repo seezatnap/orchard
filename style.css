@@ -146,6 +146,17 @@ button:disabled {
   background:
     radial-gradient(ellipse at top, #e2efe9, transparent 68%), #f6f7f1;
 }
+#connecting .brand {
+  justify-content: center;
+  margin-bottom: 16px;
+}
+#connecting {
+  text-align: center;
+  max-width: 420px;
+}
+#connecting button {
+  margin-bottom: 8px;
+}
 #login,
 dialog,
 #metrics,

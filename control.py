@@ -78,6 +78,10 @@ class LogPage(Strict):
         description="Plain text for simple clients on unfiltered pages. An initial empty index can return a rolling tail without advancing next.",
     )
     tail_only: bool | None = None
+    live_tail: str | None = Field(
+        None,
+        description="Latest heartbeat console snapshot. Replace in place, never append to indexed records.",
+    )
     next: int
     more: bool
     done: bool
@@ -289,11 +293,13 @@ def register(app, transaction, admin, reader, worker, snapshot):
                 (uid, node, batch.lease),
             ).fetchone():
                 raise HTTPException(409, "Inactive job lease")
-            if batch.offset < j["log_offset"]:
-                return {"offset": j["log_offset"]}
-            if batch.offset != j["log_offset"]:
+            if batch.offset > j["log_offset"]:
                 raise HTTPException(409, "Unexpected log offset")
-            size = sum(len(x.text.encode()) + 32 for x in batch.records)
+            # Old workers may include fresh lines in a retry after a lost ACK.
+            records = batch.records[j["log_offset"] - batch.offset :]
+            if not records:
+                return {"offset": j["log_offset"]}
+            size = sum(len(x.text.encode()) + 32 for x in records)
             if size + j["log_bytes"] > MAX_LOG:
                 raise HTTPException(413, "Attempt log limit exceeded")
             c.executemany(
@@ -305,12 +311,12 @@ def register(app, transaction, admin, reader, worker, snapshot):
                         x.time,
                         safe_log(x.text) if j["untrusted"] else x.text,
                     )
-                    for x in batch.records
+                    for x in records
                 ],
             )
             c.execute(
                 "UPDATE jobs SET log_offset=log_offset+?,log_bytes=log_bytes+? WHERE id=?",
-                (len(batch.records), size, uid),
+                (len(records), size, uid),
             )
             return {"offset": batch.offset + len(batch.records)}
 
@@ -357,14 +363,29 @@ def register(app, transaction, admin, reader, worker, snapshot):
             if not (q or attempt or warnings_only or records_only):
                 chunks = [r["text"] for r in records if r["text"]]
                 tail_only = False
-                if not records and initial:
+                if not j["ended"] or (not records and initial):
                     tail = c.execute(
                         "SELECT log FROM jobs WHERE id=?", (uid,)
                     ).fetchone()[0]
-                    if tail:
+                    if tail and not j["ended"]:
+                        plain["live_tail"] = tail
+                    prefix = "".join(chunks) if initial and not more else ""
+                    if (
+                        tail
+                        and initial
+                        and (
+                            not records
+                            or (
+                                prefix
+                                and j["attempt"] == 1
+                                and len(tail) > len(prefix)
+                                and tail.startswith(prefix)
+                            )
+                        )
+                    ):
                         chunks = [tail]
                         tail_only = True
-                plain = {"chunks": chunks, "tail_only": tail_only}
+                plain.update(chunks=chunks, tail_only=tail_only)
             return {
                 **plain,
                 "records": records,
@@ -379,6 +400,11 @@ def register(app, transaction, admin, reader, worker, snapshot):
         uid: str,
         attempt: int = Query(0, ge=0, le=11),
         points: int = Query(180, ge=2, le=1000),
+        after_elapsed: float | None = Query(
+            None,
+            ge=0,
+            description="Return up to points newer samples from this attempt in ascending elapsed order.",
+        ),
         who=reader,
     ):
         """CPU uses 100% per core. cpu_cores reports cores used, cpu_reserved_percent and rss_reserved_percent compare use to the job reservation."""
@@ -389,13 +415,20 @@ def register(app, transaction, admin, reader, worker, snapshot):
                 (uid,),
             ).fetchone()
             number = attempt or j["attempt"]
-            rows = c.execute(
-                """WITH ranked AS (SELECT id,row_number() OVER (ORDER BY id) AS n,
-                count(*) OVER () AS total FROM samples WHERE job=? AND attempt=?)
-                SELECT time,data FROM samples JOIN ranked USING(id)
-                WHERE (n-1) % max(1,(total+?-2)/(?-1))=0 OR n=total ORDER BY id""",
-                (uid, number, points, points),
-            ).fetchall()
+            if after_elapsed is not None:
+                rows = c.execute(
+                    """SELECT time,data FROM samples WHERE job=? AND attempt=? AND elapsed>?
+                       ORDER BY elapsed LIMIT ?""",
+                    (uid, number, after_elapsed, points),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    """WITH ranked AS (SELECT id,row_number() OVER (ORDER BY id) AS n,
+                    count(*) OVER () AS total FROM samples WHERE job=? AND attempt=?)
+                    SELECT time,data FROM samples JOIN ranked USING(id)
+                    WHERE (n-1) % max(1,(total+?-2)/(?-1))=0 OR n=total ORDER BY id""",
+                    (uid, number, points, points),
+                ).fetchall()
             history = []
             processes = []
             for r in rows:
@@ -412,7 +445,7 @@ def register(app, transaction, admin, reader, worker, snapshot):
     @app.get("/webhook")
     def webhook(who=admin):
         """Inspect the coordinator completion hook and recent delivery results."""
-        with transaction() as (c, _):
+        with snapshot() as (c, _):
             row = c.execute("SELECT url FROM hook").fetchone()
             return {
                 "url": row[0] if row else None,

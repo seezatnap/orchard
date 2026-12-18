@@ -1,4 +1,4 @@
-# Orchard 0.6.21
+# Orchard 0.6.22
 
 A small, self-hosted job queue for macOS and Linux workers you control. Submit a directory and a Bash command via Python, CLI, JSON API or browser. Each native worker runs the command directly on the host, so Swift, Metal, MLX, PyTorch MPS, C++ and native CPU tooling can use the hardware. Install dependencies on each eligible machine or bootstrap them in your command. There is no container image builder.
 
@@ -9,6 +9,14 @@ Orchard 0.6.19 adds [untrusted workers](ACCESS.md#untrusted-workers). Every job 
 For trusted offline CPU jobs, 0.6.5 offers [Restricted offline workers](ACCESS.md#restricted-offline-workers). The experimental sandbox restricts access to files and the network. Jobs still run under the worker’s account. Use a dedicated account for separation from your personal login.
 
 In 0.6.18 admins can [reserve CPU and host memory for GPU jobs](COORDINATOR.md#reserve-capacity-for-gpu-jobs) on individual workers. The coordinator and CLI also space out [minor RAM warnings](JOBS.md#memory-warnings) in text logs while preserving structured events.
+
+## Reconnecting to the fleet
+
+When you reload with a remembered key, Orchard shows **Connecting to your fleet** while verifying access. A temporary outage keeps the saved key and retries automatically. **Retry now** starts another check and **Use another key** clears the saved login. A rejected key returns you to sign-in.
+
+Open a job to see its last table summary immediately. Its console, attempt data and charts refresh separately from fleet history. If a read fails, check the refresh message and use **Retry details** to fetch the same job. A failed read says nothing about whether the command finished. Check the job state before resubmitting.
+
+With both ends on 0.6.22, workers can [renew existing leases independently](HTTP.md#project-transfers-and-heartbeats) during a stalled poll. Both paths need the same coordinator and database. If the watchdog stops work after a longer outage, the worker reconnects automatically when the coordinator returns. Interrupted commands do not resume. Check side effects and available files before deciding whether to rerun. Explicit shutdown, a drain or rejected credentials can still require operator action.
 
 ## Agent access
 
@@ -34,11 +42,11 @@ See the [Mac coordinator guide](COORDINATOR.md) for setup, moving an existing da
 
 ## Upgrade from an earlier release
 
-Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.21 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
+Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.22 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
 
 You can stage Mac updates with --apply during an active run. The updater waits for you to quit the app and never terminates it. Keep the terminal open. For a rolling worker upgrade, drain one worker at a time while the others take new jobs. A job pinned to a draining worker waits for that worker to return.
 
-Coordinator state survives a short restart on the same database. The worker watchdog still stops running processes after about 60 seconds without a successful poll. A cold launch, storage check or Keychain prompt can exceed that window. Plan an idle cutover for the coordinator.
+Coordinator state survives a short restart on the same database. The worker watchdog still stops running processes after about 60 seconds without a successful poll or fallback renewal. A cold launch, storage check or Keychain prompt can exceed that window. Plan an idle cutover for the coordinator.
 
 1. Stop submissions. Confirm the queue is empty and all work and uploads have finished. Quit the coordinator, back up the database, then update it. Confirm the dashboard, version and storage before continuing.
 2. On each Mac worker, choose **Drain & disconnect**, wait for **Disconnected** and quit the app. After updating, approve any Keychain prompt, check the coordinator URL and reconnect. Use --path for a nonstandard app location.
@@ -46,10 +54,10 @@ Coordinator state survives a short restart on the same database. The worker watc
 4. Confirm a new heartbeat in Fleet after each change. For a failed update, drain or stop the affected component before restoring its .before-VERSION copy. Check database compatibility before reverting a coordinator.
 
 ```bash
-python3 upgrade.py coordinator 0.6.21 --apply
-python3 upgrade.py mac 0.6.21 --apply
-sudo python3 -I upgrade.py linux 0.6.21 --apply
-python3 upgrade.py agent 0.6.21 --apply
+python3 upgrade.py coordinator 0.6.22 --apply
+python3 upgrade.py mac 0.6.22 --apply
+sudo python3 -I upgrade.py linux 0.6.22 --apply
+python3 upgrade.py agent 0.6.22 --apply
 ```
 
 ### Manual migration
@@ -146,7 +154,7 @@ Use https://compute.example.com in the app, browser and client. Sign in with the
 - Highest priority fitting job per poll, oldest first on ties, selected in a SQLite write transaction. Smaller jobs can pass a blocked job. There is no starvation protection, preemption or multi-host job. CPU jobs can overlap GPU work when capacity permits. Each Mac advertises at most one GPU slot. Offline, paused or undersized machines leave work queued.
 - CPU and GiB are **scheduling reservations**. The runner sets common numerical-library thread variables. There is no hard CPU affinity, RAM cutoff, GPU partitioning or prevention of Metal access from CPU jobs. Include GPU allocations in the unified-memory request. Leave headroom for the OS.
 - Jobs prepare files, run and deliver results independently of the polling loop. The worker allows two simultaneous uploads. Completion reports retry with delays of 1 to 30 seconds while the job retains its reservation. R2 transfers retry individual parts. Pending uploads cannot survive a worker restart.
-- Workers are marked offline after 20 seconds. A watchdog stops active work after roughly 60 seconds without a successful poll. After a 90-second lease expires, the next scheduler or status transaction marks work lost. Lost jobs never retry automatically. Opt-in retries apply to command failures. Cancellation and timeout signal the process group. Detached children, host crashes and sleep can bypass cleanup. Check the worker before retrying.
+- Workers are marked offline after 20 seconds. A watchdog stops active work after roughly 60 seconds without a successful poll or fallback renewal. After a 90-second lease expires, the next scheduler or status transaction marks work lost. Lost jobs never retry automatically. Opt-in retries apply to command failures. Cancellation and timeout signal the process group. Detached children, host crashes and sleep can bypass cleanup. Check the worker before retrying.
 - All submitters share job visibility, downloads and cancellation. Worker keys retrieve assigned work and report progress for their leases. A compromised worker can see incoming projects and falsify results. Trust all participants.
 
 ## HTTP and testing

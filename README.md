@@ -71,7 +71,7 @@ Jobs are sensitive by default. An [untrusted worker](ACCESS.md#untrusted-workers
 **From a terminal** · Pick a [release](https://github.com/seezatnap/orchard/releases) and use the [updater](upgrade.py) from a reviewed checkout. Without `--apply` it downloads and verifies a single asset in the current directory. Workers need no GitHub credentials.
 
 ```bash
-python3 upgrade.py agent 0.6.21
+python3 upgrade.py agent 0.6.22
 ```
 
 For an existing installation, [follow the upgrade checklist](OPERATIONS.md#upgrade-from-an-earlier-release). Upgrade the coordinator first, then drain and upgrade one worker at a time. Keep the previous apps and a database backup until you’ve confirmed the fleet is online.

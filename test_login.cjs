@@ -100,7 +100,7 @@ test("successful login survives reload and signs out across tabs", async () => {
   assert.equal(storage.get(key), "example");
   assert.equal(first.element("secret").value, "");
   const second = await tab(storage);
-  assert.deepEqual(second.calls, [["/fleet","Bearer example"]]);
+  assert.deepEqual(second.calls, [["/fleet?compact=true","Bearer example"]]);
   assert.equal(second.element("panel").hidden, false);
   first.element("logout").onclick();
   assert.equal(storage.size, 0);
@@ -132,8 +132,8 @@ test("outage retains saved login and revocation removes it", async () => {
 test("fleet reconnects through two gateway failures and never retries submissions", async () => {
   const storage = new Map([[key,"saved"]]);
   const recovered = await tab(storage,[502,504,200,503]);
-  assert.deepEqual(recovered.delays,[500,1500]);
-  assert.deepEqual(recovered.calls,Array(3).fill(["/fleet","Bearer saved"]));
+  assert.deepEqual(recovered.delays,[350,900]);
+  assert.deepEqual(recovered.calls,Array(3).fill(["/fleet?compact=true","Bearer saved"]));
   assert.equal(recovered.element("panel").hidden,false);
   await assert.rejects(recovered.context.api("/jobs",{command:"true"}),/503/);
   assert.equal(recovered.calls.length,4);
@@ -373,4 +373,77 @@ test("version pills and admin actions distinguish stable releases and old worker
   assert.match(render(), /Manual update required/);
   k.worker_version = "<script>";
   assert.doesNotMatch(render(), /<script>/);
+});
+
+test("saved-key reload hides login through timeouts and recovers without re-entry", async () => {
+  const storage = new Map([[key,"saved"]]);
+  const t = await tab(storage,[500,500,500,200]);
+  assert.equal(t.element("login").hidden,true);
+  assert.equal(t.element("connecting").hidden,false);
+  assert.match(t.element("connectionNote").textContent,/Retrying automatically/);
+  assert.equal(storage.get(key),"saved");
+  await t.element("connectAgain").onclick();
+  assert.equal(t.element("panel").hidden,false);
+  assert.equal(t.element("welcome").hidden,true);
+  assert.equal(t.calls.length,4);
+  const denied = await tab(storage,401);
+  assert.equal(denied.element("login").hidden,false);
+  assert.equal(denied.element("connecting").hidden,true);
+  assert.equal(storage.size,0);
+});
+
+test("job read retries 500 while writes and permanent denials are not replayed", async () => {
+  const t = await tab(new Map(),[500,503,200,500,403]);
+  await t.context.api("/jobs/abc");
+  assert.deepEqual(t.delays,[350,900]);
+  await assert.rejects(t.context.api("/jobs/abc/cancel",{grace:0}),/500/);
+  await assert.rejects(t.context.api("/jobs/abc"),/permissions/);
+  assert.equal(t.calls.length,5);
+});
+
+test("job opens from the table without a fleet fetch and renders before metrics", async () => {
+  const {context,element}=await tab(new Map());
+  vm.runInContext('data={now:12,keys:[],role:"admin"};visibleJobs=[{id:"abc",name:"Cached",state:"running"}]',context);
+  element("modal").open=true;
+  element("attempt").dataset={};
+  element("memoryWarning").dataset={};
+  element("changePriority").dataset={};
+  element("processes").querySelector=()=>({});
+  const job={id:"abc",name:"Live",state:"running",created:1,started:1,ended:null,code:null,
+    command:"echo hello",attempt:1,attempts:[],tags:[],log:"hello",cpu:1,ram:2};
+  const paths=[];
+  let release;
+  context.api=async path=>{
+    paths.push(path);
+    if(path.includes("metrics"))return new Promise(resolve=>{release=resolve});
+    return job;
+  };
+  context.openJob("abc");
+  assert.equal(element("title").textContent,"Cached");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(paths,["/jobs/abc/metrics?attempt=0","/jobs/abc"]);
+  assert.equal(element("title").textContent,"Live");
+  assert.equal(element("log").textContent,"hello");
+  job.log="still live";
+  const next = context.inspect("abc", true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(element("log").textContent,"still live");
+  assert.deepEqual(paths,["/jobs/abc/metrics?attempt=0","/jobs/abc","/jobs/abc"]);
+  release({attempt:1,samples:[{elapsed:1,cpu:5,rss:23}],processes:[]});
+  await next;
+  assert.match(element("charts").innerHTML,/CPU/);
+  context.api=async path=>{
+    paths.push(path);
+    if(path.includes("metrics"))throw Error("metrics timeout");
+    return {...job,log:"updated"};
+  };
+  await context.inspect("abc");
+  assert.match(paths.at(-2),/after_elapsed=1/);
+  assert.equal(element("log").textContent,"updated");
+  assert.match(element("detailNote").textContent,/Metrics unavailable/);
+  context.api=async ()=>{throw Error("HTTP 500")};
+  await context.inspect("abc");
+  assert.equal(element("log").textContent,"updated");
+  assert.equal(element("reloadJob").hidden,false);
+  assert.match(element("detailNote").textContent,/HTTP 500/);
 });

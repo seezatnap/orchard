@@ -100,6 +100,86 @@ class R2(Coordinator):
         self.assertEqual(j["state"], expected, j["log"])
         return j
 
+    def test_checkpoint_retry_after_lost_registration_and_console_failure(self):
+        import io
+        import threading
+        from urllib.error import HTTPError
+
+        import worker
+
+        # Use ORCHARD_TEST_CHECKPOINT_BYTES=121000000 for the reported size.
+        size = int(os.environ.get("ORCHARD_TEST_CHECKPOINT_BYTES", PART + 1234))
+        uid = self.user.run(
+            f'echo trained; for x in best last; do truncate -s {size} "$ORCHARD_OUTPUT/$x.pt"; done'
+        )
+        policy = {
+            "host": "ci",
+            "cpu": 2,
+            "ram": 4,
+            "gpu": False,
+            "path": "/usr/bin:/bin",
+        }
+        job = self.worker.call(
+            "/poll",
+            {
+                "host": "ci",
+                "cpu": 2,
+                "ram": 4,
+                "gpu": False,
+                "active": {},
+                "r2": True,
+                "observations": True,
+            },
+        )["job"]
+        call = self.worker.call
+        registrations = []
+
+        def flaky(path, body):
+            if path.endswith("/uploads"):
+                if body["kind"] == "log":
+                    raise HTTPError(
+                        path, 500, "Internal Server Error", {}, io.BytesIO()
+                    )
+                result = call(path, body)
+                registrations.append(result["id"])
+                if len(registrations) == 1:
+                    raise TimeoutError()
+                return result
+            return call(path, body)
+
+        with (
+            patch.object(self.worker, "call", side_effect=flaky),
+            patch("transfers.time", **{"sleep.return_value": None}),
+        ):
+            worker.Run(job, policy).run(
+                self.worker,
+                threading.Event(),
+                threading.Semaphore(),
+                threading.Semaphore(),
+            )
+        detail = self.user.status(uid)
+        self.assertEqual(len(registrations), 3, detail["log"])
+        self.assertEqual(registrations[0], registrations[1])
+        self.assertEqual(detail["failure"]["code"], "output_failed")
+        self.assertIn("console.jsonl during registration (HTTP 500", detail["log"])
+        self.assertEqual({f["name"] for f in detail["files"]}, {"best.pt", "last.pt"})
+        digest = hashlib.sha256()
+        for _ in range(size // 1000000):
+            digest.update(bytes(1000000))
+        digest.update(bytes(size % 1000000))
+        for f in detail["files"]:
+            self.assertEqual(f["size"], size)
+            self.assertEqual(f["sha256"], digest.hexdigest())
+            with self.store.client.get_object(**self.store.params(f["id"]))[
+                "Body"
+            ] as stream:
+                check = hashlib.sha256()
+                while block := stream.read(1024**2):
+                    check.update(block)
+                self.assertEqual(check.hexdigest(), f["sha256"])
+        self.assertEqual(self.user.call("/storage")["used"], 2 * size)
+        print("Verified checkpoint bytes", size, "x2")
+
     def test_timeout_publishes_partial_files_without_retry(self):
         uid = self.user.run(
             'echo started; mkdir "$ORCHARD_OUTPUT/logs"; '

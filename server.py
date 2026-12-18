@@ -25,6 +25,7 @@ from fastapi.security import HTTPBearer
 from mistune.plugins.table import table
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as HTTPError
+from starlette.middleware.gzip import GZipMiddleware
 
 import agent_bundle
 import control
@@ -209,6 +210,20 @@ def failure(status, detail, *, code=None, hint=None, field=None):
     )
 
 
+@app.exception_handler(sqlite3.OperationalError)
+async def database_error(req, exc):
+    if getattr(exc, "sqlite_errorname", "").startswith(
+        ("SQLITE_BUSY", "SQLITE_LOCKED")
+    ):
+        return failure(
+            503,
+            "Coordinator database is busy.",
+            code="database_busy",
+            hint="Retry reads shortly. Check job history before repeating a submission.",
+        )
+    raise exc
+
+
 @app.exception_handler(projects.InvalidProject)
 async def invalid_project(req, exc):
     status = 400 if req.url.path.endswith("/complete") else 422
@@ -357,6 +372,9 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "CREATE INDEX IF NOT EXISTS active_artifact_inputs ON jobs(json_extract(spec,'$.input_artifact')) WHERE ended IS NULL"
     )
     control.setup(conn)
+
+
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)
 
 
 @app.middleware("http")
@@ -530,6 +548,25 @@ def snapshot():
         c.row_factory = sqlite3.Row
         c.execute("BEGIN")
         yield c, time.time()
+
+
+@contextmanager
+def status_snapshot(uid):
+    # The maintenance loop normally expires leases. Preserve prompt expiry on
+    # reads without acquiring the writer lock to render every detail.
+    with snapshot() as (c, now):
+        due = c.execute(
+            """SELECT 1 FROM jobs WHERE id=? AND
+               ((state IN ('running','stopping') AND expires<?) OR inputs_until<=?)""",
+            (uid, now, now),
+        ).fetchone()
+        if not due:
+            yield c, now
+            return
+    with transaction():
+        pass
+    with snapshot() as state:
+        yield state
 
 
 control.register(app, transaction, admin, reader, worker, snapshot)
@@ -1034,6 +1071,7 @@ storage.register(
     authorize("worker", "untrusted_worker", "admin", "agent", "submit"),
     validate_upload,
     ErrorResponse,
+    snapshot,
 )
 
 
@@ -1403,9 +1441,15 @@ def waiting(j, nodes, now):
 
 
 @app.get("/fleet")
-def fleet(who=reader):
+def fleet(
+    who=reader,
+    compact: bool = Query(
+        False,
+        description="Return job states only for the dashboard counters. Read /jobs for paginated detail.",
+    ),
+):
     """Worker keys include availability (pending, online, paused, draining, disconnected or offline), availability_reason and the last heartbeat timestamp in seen. A stale heartbeat cannot establish why a worker went offline. gpu_reserve is configured CPU and host GiB for GPU jobs. Subtract gpu_hold in addition to used for CPU-only placement."""
-    with transaction() as (c, now):
+    with snapshot() as (c, now):
         nodes = workers(c, now)
         keys = list(nodes.values())
         if who == "admin":
@@ -1422,13 +1466,15 @@ def fleet(who=reader):
         )
         if not role:
             raise HTTPException(401)
+        fields = "id,state" if compact else columns
         jobs = [
-            unpack(r, c, now)
-            for r in c.execute(f"""SELECT {columns} FROM jobs WHERE ended IS NULL
+            dict(r) if compact else unpack(r, c, now)
+            for r in c.execute(f"""SELECT {fields} FROM jobs WHERE ended IS NULL
             OR id IN (SELECT id FROM jobs WHERE ended IS NOT NULL ORDER BY ended DESC LIMIT 100)
             ORDER BY created DESC""")
         ]
-        describe_queue(c, now, jobs, nodes)
+        if not compact:
+            describe_queue(c, now, jobs, nodes)
         return {
             "storage": store.summary(c),
             "linux_download": LINUX_BUNDLE.is_file(),
@@ -1509,7 +1555,7 @@ def history(
 
 @app.get("/jobs/{uid}", responses={200: {"model": JobDetail}})
 def detail(uid: str, who=reader):
-    with transaction() as (c, now):
+    with status_snapshot(uid) as (c, now):
         return job_detail(c, now, uid)
 
 
@@ -1696,7 +1742,7 @@ async def wait_for_job(
 @app.get("/jobs/{uid}/inputs")
 def inputs(uid: str, who=user):
     """Original submitting key or admin only. Returns inline base64 bundle or a temporary R2 link."""
-    with transaction() as (c, _):
+    with status_snapshot(uid) as (c, _):
         row = c.execute(
             "SELECT spec,bundle,replayable,ended FROM jobs WHERE id=?", (uid,)
         ).fetchone()
@@ -1828,7 +1874,37 @@ def cancel(uid: str, opts: Cancel | None = None, who=user):
 class Progress(Strict):
     metrics: control.Sample | None = None
     lease: str
-    log: str = Field(max_length=32768)
+    log: str | None = Field(
+        None,
+        max_length=32768,
+        description="Omit an unchanged, acknowledged tail only after compact_heartbeats negotiation.",
+    )
+
+
+class Renew(Strict):
+    active: dict[str, str] = Field(max_length=1024)
+
+
+@app.post("/renew")
+def renew(body: Renew, node=worker):
+    """Fallback if a poll stalls. Renew existing leases only, without dispatch, logs or metrics."""
+    keep, terminate = [], {}
+    with transaction() as (c, now):
+        if not c.execute("SELECT 1 FROM keys WHERE id=?", (node,)).fetchone():
+            raise HTTPException(401)
+        for uid, lease in body.active.items():
+            r = c.execute(
+                """UPDATE jobs SET expires=? WHERE id=? AND node=? AND lease=?
+                   AND state IN ('running','stopping') AND expires>=? RETURNING state,grace""",
+                (now + 90, uid, node, lease, now),
+            ).fetchone()
+            if r:
+                keep.append(uid)
+                if r["state"] == "stopping":
+                    terminate[uid] = r["grace"]
+        if keep:
+            c.execute("UPDATE keys SET seen=? WHERE id=?", (now, node))
+    return {"keep": keep, "terminate": terminate}
 
 
 class Poll(Resources):
@@ -1936,14 +2012,19 @@ def poll(p: Poll, node=worker):
                     terminate[r["id"]] = r["grace"]
                 keep.append(r["id"])
                 changed.add(r["id"])
-                c.execute(
-                    "UPDATE jobs SET expires=?,log=? WHERE id=?",
-                    (
-                        now + 90,
-                        control.safe_log(a.log) if untrusted else a.log,
-                        r["id"],
-                    ),
-                )
+                if a.log is None:
+                    c.execute(
+                        "UPDATE jobs SET expires=? WHERE id=?", (now + 90, r["id"])
+                    )
+                else:
+                    c.execute(
+                        "UPDATE jobs SET expires=?,log=? WHERE id=?",
+                        (
+                            now + 90,
+                            control.safe_log(a.log) if untrusted else a.log,
+                            r["id"],
+                        ),
+                    )
         hold_update, action = releases.directive(c, node, p, bool(p.active or leased))
         if (
             not maintenance.is_set()
@@ -2042,6 +2123,7 @@ def poll(p: Poll, node=worker):
                             k: s["artifact_info"][k] for k in ("size", "sha256")
                         }
                 return {
+                    "compact_heartbeats": True,
                     "deferred_bundles": True,
                     "drain_status": True,
                     "worker_platform": True,
@@ -2065,6 +2147,7 @@ def poll(p: Poll, node=worker):
                     ),
                 }
         return {
+            "compact_heartbeats": True,
             "deferred_bundles": True,
             "drain_status": True,
             "worker_platform": True,
@@ -2080,6 +2163,7 @@ def poll(p: Poll, node=worker):
 
 
 class Finish(Progress):
+    log: str = Field(max_length=32768)
     code: int
     command_failed: bool = False
     phase: Literal["preparation", "execution", "infrastructure"] | None = None

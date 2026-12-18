@@ -38,7 +38,9 @@ def retry_job_read(exc, delays):
     if delay is None:
         return False
     if isinstance(exc, urllib.error.HTTPError):
-        if exc.code not in (502, 503, 504) or (exc.headers or {}).get("Retry-After"):
+        if exc.code not in (500, 502, 503, 504) or (exc.headers or {}).get(
+            "Retry-After"
+        ):
             return False
         exc.close()
     time.sleep(delay)
@@ -316,7 +318,7 @@ class Client:
 
     def _job_read(self, path):
         # Retry the complete GET, including socket errors reading the body.
-        # Restrict this to status and manifests. Individual signed links and
+        # Individual signed links and
         # streaming waits already have their own retry budgets.
         delays = iter(JOB_READ_DELAYS)
         while True:
@@ -350,10 +352,10 @@ class Client:
         )
 
     def metrics(self, uid, **options):
-        return self.call(f"/jobs/{uid}/metrics?" + urllib.parse.urlencode(options))
+        return self._job_read(f"/jobs/{uid}/metrics?" + urllib.parse.urlencode(options))
 
     def log_page(self, uid, **options):
-        return self.call(f"/jobs/{uid}/logs?" + urllib.parse.urlencode(options))
+        return self._job_read(f"/jobs/{uid}/logs?" + urllib.parse.urlencode(options))
 
     def logs(self, uid, after=0, follow=False, **filters):
         filters.setdefault("records_only", True)

@@ -22,7 +22,13 @@
       </symbol>
     </svg>
     <div id="welcome">
-      <form id="login">
+      <div id="connecting" class="intro">
+        <div class="brand"><svg aria-hidden="true"><use href="#mark" /></svg>Orchard</div>
+        <p role="status" id="connectionNote">Connecting to your fleet…</p>
+        <button hidden id="connectAgain">Retry now</button>
+        <button hidden id="changeKey">Use another key</button>
+      </div>
+      <form id="login" hidden>
         <div class="scenery"></div>
         <div class="intro">
           <div class="brand">

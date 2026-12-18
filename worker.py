@@ -152,6 +152,7 @@ class Run:
         self.log = b""
         self.reason = ""
         self.proc = None
+        self.killed_proc = None
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.upload_error = ""
@@ -204,9 +205,10 @@ class Run:
                 timer.start()
 
     def _kill_group(self):
-        if self.proc:
+        if self.proc and self.proc is not self.killed_proc:
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
+                self.killed_proc = self.proc
             except ProcessLookupError:
                 pass
 
@@ -480,26 +482,78 @@ class Run:
                 reader.join(0.5)
         return code or int(self.execution_timeout or bool(self.reason))
 
-    def publish(self, client, out, uploads):
+    def publish(self, client, out, uploads, stop):
+        # Save checkpoints first. A broken log archive or a single bad file
+        # must not prevent independent files from reaching durable storage.
+        errors = []
         limits = self.j["storage"]
-        outputs = list(files(out, False, limits["job_limit"]))
-        pending = [(f, f.relative_to(out).as_posix(), "artifact") for f in outputs]
+        pending = []
+        if not self.cancelled.is_set():
+            try:
+                pending = [
+                    (f, f.relative_to(out).as_posix(), "artifact")
+                    for f in files(out, False, limits["job_limit"])
+                ]
+            except (OSError, ValueError) as exc:
+                errors.append(f"Output inventory failed: {exc}")
+        if self.log_path.exists() and self.log_path.stat().st_size:
+            pending.append((self.log_path, "console.jsonl", "log"))
 
-        if (
-            any(f.stat().st_size > limits["file_limit"] for f, _, _ in pending)
-            or sum(f.stat().st_size for f, _, _ in pending) > limits["job_limit"]
-        ):
-            raise ValueError("R2 file or job size limit exceeded")
         for path, name, kind in pending:
-            self.check()
+            if stop.is_set():
+                break
+            if self.cancelled.is_set() and kind != "log":
+                continue
 
             def progress(done, total, label=name):
                 self.phase = f"\nUploading {label} · {done}/{total} bytes"
 
-            progress(0, path.stat().st_size)
-            with uploads:
-                transfers.upload(client, path, name, kind, self.j, self.check, progress)
+            def check(kind=kind):
+                if stop.is_set():
+                    raise ValueError("Worker stopped")
+                if kind != "log":
+                    self.check()
+
+            try:
+                size = path.stat().st_size
+                if size > limits["file_limit"]:
+                    raise ValueError(
+                        f"{size} bytes exceeds the {limits['file_limit']} byte per-file limit"
+                    )
+                progress(0, size)
+                with uploads:
+                    transfers.upload(client, path, name, kind, self.j, check, progress)
+            except (
+                OSError,
+                http.client.HTTPException,
+                ValueError,
+                RuntimeError,
+            ) as exc:
+                stage = getattr(exc, "upload_stage", "transfer")
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                    detail = f"HTTP {exc.code} · {getattr(exc, 'detail', exc.reason)}"
+                elif isinstance(exc, ValueError):
+                    detail = str(exc)
+                else:
+                    detail = type(exc).__name__
+                errors.append(
+                    f"R2 upload failed for {name} during {stage} ({detail[:256]})"
+                )
+                if isinstance(exc, urllib.error.HTTPError) and (
+                    exc.code == 401
+                    or (
+                        exc.code == 409
+                        and getattr(exc, "detail", "") == "Inactive job lease"
+                    )
+                ):
+                    break
         self.phase = ""
+        if errors:
+            summary = "\n".join(errors[:5])
+            if len(errors) > 5:
+                summary += f"\n{len(errors) - 5} more upload failures"
+            raise ValueError(summary)
 
     def run(self, client, stop, uploads, reports):
         code, result = 1, None
@@ -528,32 +582,12 @@ class Run:
                     if self.journal and not self.journal.close():
                         self.reason += "\nConsole index incomplete or truncated"
                 try:
-                    if (
-                        remote
-                        and self.log_path.exists()
-                        and self.log_path.stat().st_size
-                        and not stop.is_set()
-                    ):
-                        with uploads:
-                            transfers.upload(
-                                client, self.log_path, "console.jsonl", "log", self.j
-                            )
+                    if remote:
+                        self.publish(client, out, uploads, stop)
                     if self.cancelled.is_set() or stop.is_set():
                         code = code or 1
-                    elif remote:
-                        self.publish(client, out, uploads)
-                    else:
+                    elif not remote:
                         result = pack(out) or None
-                except urllib.error.HTTPError as e:
-                    with e:
-                        try:
-                            detail = json.load(e)["detail"]
-                        except (ValueError, KeyError, TypeError):
-                            detail = e.reason
-                    if not code:
-                        self.stage = "infrastructure"
-                    self.reason += f"\nR2 upload failed (HTTP {e.code}) · {detail}"
-                    code = code or 1
                 except (OSError, ValueError, RuntimeError, zipfile.LargeZipFile) as e:
                     if not code:
                         self.stage = "infrastructure"
@@ -623,12 +657,13 @@ class Run:
             delay = min(30, delay * 2)
 
 
-WORKER_VERSION = "0.6.21"
+WORKER_VERSION = "0.6.22"
 
 
 def load_engine(request, directory):
     """Import a verified worker archive while idle. Keep the host transport and control pipe."""
     import importlib
+
     import upgrade
 
     release = request["version"]
@@ -686,7 +721,7 @@ def serve(policy, client, stop, paused, interval=2, draining=None):
             try:
                 candidate = tempfile.TemporaryDirectory()
                 engine = load_engine(request, Path(candidate.name))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - reject a broken engine and keep serving
                 if candidate:
                     candidate.cleanup()
                 failed = request.get("version", "")
@@ -706,7 +741,29 @@ def serve(policy, client, stop, paused, interval=2, draining=None):
             active_archive.cleanup()
 
 
+LEASE_WATCHDOG_SECONDS = 60
+RENEW_AFTER_SECONDS = 8
+
+
 def session(policy, client, stop, paused, interval, draining, failed):
+    # Keep the same engine (including a queued upgrade) and operator controls.
+    # Only a lease watchdog timeout may automatically reconnect.
+    while not stop.is_set():
+        expired = threading.Event()
+        result = _connected(
+            policy, client, stop, paused, interval, draining, failed, expired
+        )
+        if not expired.is_set() or stop.is_set() or (draining and draining.is_set()):
+            return result
+        print(
+            "Connection error: Lease watchdog expired. Reconnecting without replaying jobs.",
+            flush=True,
+        )
+        stop.wait(interval)
+
+
+def _connected(policy, client, shutdown, paused, interval, draining, failed, expired):
+    stop = threading.Event()
     finished = threading.Event()
     managed = (
         not policy.get("restricted")
@@ -733,13 +790,46 @@ def session(policy, client, stop, paused, interval, draining, failed):
     uploads = threading.BoundedSemaphore(2)
     reports = threading.BoundedSemaphore(2)
     last = time.monotonic()
+    compact = False
+    acknowledged = {}
+
+    def renew_if_stalled():
+        nonlocal last
+        while not finished.wait(0.5):
+            now = time.monotonic()
+            if not compact or not running or now - last < RENEW_AFTER_SECONDS:
+                continue
+            active = {k: r for k, r in list(running.items()) if not r.done.is_set()}
+            if not active or shutdown.is_set() or stop.is_set():
+                continue
+            try:
+                reply = client.call(
+                    "/renew", {"active": {k: r.j["lease"] for k, r in active.items()}}
+                )
+                if finished.is_set() or stop.is_set():
+                    return
+                for uid, run in active.items():
+                    if uid not in reply["keep"]:
+                        run.kill("\nLease no longer active")
+                    elif uid in reply["terminate"]:
+                        run.terminate(reply["terminate"][uid])
+                if all(uid in reply["keep"] for uid in active):
+                    last = max(last, now)
+            except (OSError, ValueError, http.client.HTTPException, KeyError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                finished.wait(2)
 
     def guard():
-        while not stop.wait(0.25):
-            if finished.is_set():
-                return
-            if running and time.monotonic() - last > 60:
-                stop.set()
+        while not finished.wait(0.25):
+            if shutdown.is_set() or stop.is_set():
+                break
+            if running and time.monotonic() - last > LEASE_WATCHDOG_SECONDS:
+                expired.set()
+                break
+        else:
+            return
+        stop.set()
         for run in list(running.values()):
             run.kill("\nDisconnected")
 
@@ -747,8 +837,9 @@ def session(policy, client, stop, paused, interval, draining, failed):
         target=telemetry.observe, args=(running, finished), daemon=True
     ).start()
     threading.Thread(target=guard, daemon=True).start()
+    threading.Thread(target=renew_if_stalled, daemon=True).start()
     try:
-        while not stop.is_set():
+        while not shutdown.is_set() and not stop.is_set():
             final_poll = False
             try:
                 for uid, run in list(running.items()):
@@ -765,20 +856,32 @@ def session(policy, client, stop, paused, interval, draining, failed):
                 # reject this field and must never assign native work here.
                 if offline:
                     payload["restricted"] = True
+                active = {k: r.progress() for k, r in running.items()}
+                tails = {k: p["log"] for k, p in active.items()}
+                if compact:
+                    for k, p in active.items():
+                        if acknowledged.get(k) == tails[k]:
+                            del p["log"]
                 reply = client.call(
                     "/poll",
                     dict(
                         payload,
-                        active={k: r.progress() for k, r in running.items()},
+                        active=active,
                         paused=negotiating or paused.is_set() or draining_now,
                         r2=True,
                         observations=True,
                         **capabilities,
                     ),
                 )
-                if final_poll or stop.is_set():
+                if final_poll or stop.is_set() or shutdown.is_set():
                     break
                 drain_status = reply.get("drain_status", False)
+                compact = reply.get("compact_heartbeats", False)
+                acknowledged = (
+                    {k: tails[k] for k in reply["keep"] if k in tails}
+                    if compact
+                    else {}
+                )
                 negotiating = False
                 capabilities = {"projects": True} if reply.get("projects") else {}
                 if reply.get("deferred_bundles"):
@@ -848,6 +951,9 @@ def session(policy, client, stop, paused, interval, draining, failed):
                     flush=True,
                 )
             except (OSError, ValueError, http.client.HTTPException, KeyError) as e:
+                acknowledged.clear()
+                if isinstance(e, urllib.error.HTTPError) and e.code == 422:
+                    compact = False
                 print("Connection error: " + str(e), flush=True)
                 if final_poll:
                     if isinstance(e, urllib.error.HTTPError):
@@ -869,6 +975,7 @@ def session(policy, client, stop, paused, interval, draining, failed):
                         break
             stop.wait(interval)
     finally:
+        stop.set()
         finished.set()
         for run in running.values():
             run.kill("\nStopped")

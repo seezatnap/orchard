@@ -644,11 +644,13 @@ def execute(a, tmp):
     if action == "retry":
         return {"id": c.retry(a.id)}
     if action == "logs":
+        indexed = "".join(row["text"] for row in c.logs(a.id))
         job = c.status(a.id)
+        tail = job["log"]
         return {
             "id": a.id,
             "untrusted": job.get("untrusted", False),
-            "log": "".join(row["text"] for row in c.logs(a.id)) or job["log"],
+            "log": tail if tail.startswith(indexed) else indexed,
             "failure": job.get("failure"),
         }
     return c.status(a.id)

@@ -37,8 +37,10 @@ function duration(t) {
   if (sec < 3600) return Math.floor(sec / 60) + "m " + (sec % 60) + "s";
   return Math.floor(sec / 3600) + "h " + (Math.floor(sec / 60) % 60) + "m";
 }
+let receivedAt = Date.now();
+const fleetTime = () => data.now + (Date.now() - receivedAt) / 1000;
 const elapsed = (j) =>
-  duration((j.ended || data.now) - (j.started || j.created));
+  duration((j.ended || fleetTime()) - (j.started || j.created));
 
 const rememberedKey = "orchard.accessKey.v1";
 let remembered = false;
@@ -81,16 +83,27 @@ async function api(path, body, method = body ? "POST" : "GET", binary = false) {
     },
     body: body ? JSON.stringify(body) : undefined,
   };
-  let r = await fetch(path, options);
   const fleet = path === "/fleet" && method === "GET";
-  if (fleet) {
-    for (const delay of [500, 1500]) {
-      if (![502, 503, 504].includes(r.status) || r.headers.get("Retry-After")) break;
+  const dashboardRead = method === "GET" && (fleet ||
+    /^\/jobs(?:\?|\/[a-z0-9_-]+(?:$|\/(?:metrics|logs|files)\?))/i.test(path));
+  const delays = dashboardRead ? [350, 900] : [];
+  let r;
+  for (let attempt = 0; ; attempt++) {
+    if (credential !== token) throw Error("Sign-in changed during refresh.");
+    if (dashboardRead && typeof AbortSignal !== "undefined" && AbortSignal.timeout)
+      options.signal = AbortSignal.timeout(fleet && !data && remembered && !attempt ? 1250 : 4500);
+    try {
+      r = await fetch(fleet ? "/fleet?compact=true" : path, options);
+      if (r.ok) return binary ? await r.blob() : await r.json();
+      if (attempt >= delays.length || ![500, 502, 503, 504].includes(r.status) ||
+          r.headers.get("Retry-After")) break;
       await r.body?.cancel();
-      await new Promise(resolve => setTimeout(resolve, delay));
-      if (credential !== token) throw Error("Sign-in changed during fleet refresh.");
-      r = await fetch(path, options);
+    } catch (error) {
+      if (!dashboardRead) throw error;
+      if (attempt >= delays.length) throw Error("The coordinator did not respond. Check your connection.");
     }
+    if (fleet && !data && remembered) $("connectionNote").textContent = "Reconnecting to your fleet…";
+    await new Promise(resolve => setTimeout(resolve, delays[attempt]));
   }
   if (!r.ok) {
     if (r.status === 401 && credential === token && remembered) {
@@ -99,7 +112,7 @@ async function api(path, body, method = body ? "POST" : "GET", binary = false) {
     }
     const {detail, error} = (await r.json().catch(() => null)) || {};
     if (error?.hint) throw Error((r.status === 401 ? "Invalid or revoked access key" : error.message) + " " + error.hint);
-    if (fleet && !detail && [502, 503, 504].includes(r.status)) {
+    if (fleet && !detail && [500, 502, 503, 504].includes(r.status)) {
       throw Error(`GET /fleet returned HTTP ${r.status}. Check the coordinator and its proxy, then retry.`);
     }
     const msg = {
@@ -113,7 +126,6 @@ async function api(path, body, method = body ? "POST" : "GET", binary = false) {
         "Request failed (" + r.status + ")",
     );
   }
-  return binary ? r.blob() : r.json();
 }
 function fail(e) {
   $(
@@ -133,6 +145,8 @@ $("close").onclick = () => $("modal").close();
 $("modal").onclose = () => {
   selected = "";
   $("body").replaceChildren();
+  metricCache = null;
+  if (data && token) refresh();
 };
 $("login").onsubmit = async (e) => {
   e.preventDefault();
@@ -394,9 +408,8 @@ function render() {
       "</div>";
   renderJobs();
 }
-let historyRequest = 0;
+let historyRequest = 0, visibleJobs = [], pendingHistory = "";
 async function renderJobs() {
-  const request = ++historyRequest;
   const f = $("filter").value.toLowerCase(),
     q = $("search").value.trim();
   const full = location.hash === "#jobs";
@@ -424,12 +437,26 @@ async function renderJobs() {
         new Date($("until").value + "T23:59:59.999").getTime() / 1000,
       );
   }
-  const { jobs: rows, total } = await api("/jobs?" + params);
+  const path = "/jobs?" + params;
+  if (pendingHistory === path) return;
+  const request = ++historyRequest;
+  pendingHistory = path;
+  let result;
+  try {
+    result = await api(path);
+  } catch (error) {
+    if (request === historyRequest) $("error").textContent = "Couldn’t load jobs. " + error.message;
+    return;
+  } finally {
+    if (request === historyRequest) pendingHistory = "";
+  }
   if (request !== historyRequest) return;
+  const { jobs: rows, total } = result;
   if (start >= total && page > 0) {
     page--;
     return renderJobs();
   }
+  visibleJobs = rows;
   $("jobCount").textContent = total;
   $("pager").hidden = total <= size;
   $("prev").disabled = page === 0;
@@ -512,9 +539,11 @@ async function refresh(login = false) {
     return;
   }
   refreshing = true;
+  if (selected) inspect(selected, true);
   try {
     const first = !data;
     data = await api("/fleet");
+    receivedAt = Date.now();
     renderVersion();
     $("error").textContent = "";
     if (first && login) {
@@ -539,15 +568,22 @@ async function refresh(login = false) {
     if (first) route();
     else if (!$("library").hidden) await loadFiles();
     else if ($("documentation").hidden) render();
-    if (selected) await inspect(selected);
   } catch (e) {
     if (!data) {
-      token = "";
-      remembered = false;
+      if (remembered && savedKey() === token) {
+        $("connectionNote").textContent = "Can’t reach the coordinator. Retrying automatically. " + e.message;
+        $("connectAgain").hidden = $("changeKey").hidden = false;
+      } else {
+        token = "";
+        remembered = false;
+        $("connecting").hidden = true;
+        $("login").hidden = false;
+      }
     }
     $("health").textContent = "Disconnected";
     $("health").classList.add("down");
-    fail(e);
+    if (data) $("error").textContent = e.message;
+    else fail(e);
   } finally {
     refreshing = false;
     if (again) {
@@ -557,7 +593,10 @@ async function refresh(login = false) {
   }
 }
 setInterval(() => {
-  if (!document.hidden) refresh();
+  if (document.hidden) return;
+  // While inspecting a job, refresh its data independently of fleet history.
+  if (selected && data) inspect(selected, true);
+  else if (!refreshing) refresh();
 }, 3000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
@@ -835,6 +874,7 @@ function openJob(id) {
   show(
     "Job",
     `<div class="row" id="state"></div><p id="info"></p><code id="uid"></code><div id="ancestry"></div>
+    <div class="row"><span id="detailNote" class="faint" role="status"></span><button hidden id="reloadJob">Retry details</button></div>
     <div class="row"><button hidden id="cancel">Cancel job</button><button hidden id="force" class="danger">Force kill</button><button hidden id="retry">Run again</button><button hidden id="changePriority">Change priority</button><button class="primary" hidden id="download">Download ZIP</button></div>
     <div id="trustWarning" class="overrun" role="status" hidden>Untrusted host · Verify logs and results independently before use. Treat downloads as untrusted data.</div>
     <div id="memoryWarning" role="status" hidden></div>
@@ -855,6 +895,7 @@ function openJob(id) {
     <h3>Command</h3><code id="command"></code><div id="jobFiles"></div>`,
   );
   selected = id;
+  metricCache = null;
   $("uid").textContent = id;
   $("cancel").onclick = async () => {
     const queued = $("cancel").textContent === "Cancel job";
@@ -930,7 +971,17 @@ function openJob(id) {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   };
-  refresh();
+  const cached = visibleJobs.find(j => j.id === id);
+  if (cached) {
+    $("title").textContent = cached.name;
+    $("state").innerHTML = tag(cached.state) + " · " + esc(machine(cached));
+    $("command").textContent = cached.command || "";
+  }
+  $("detailNote").textContent = "Loading job details…";
+  $("attempt").disabled = true;
+  $("log").textContent = "Loading console…";
+  $("reloadJob").onclick = () => inspect(id);
+  inspect(id);
 }
 let inspection = 0,
   logRequest = 0,
@@ -1023,10 +1074,71 @@ function measurements(m, job) {
     )
     .join("");
 }
-async function inspect(id) {
+let metricCache = null, inspecting = 0, pendingMetrics = null;
+function readMetrics(query) {
+  if (pendingMetrics?.query === query) return pendingMetrics.promise;
+  const promise = api(query).catch(() => null).finally(() => {
+    if (pendingMetrics?.promise === promise) pendingMetrics = null;
+  });
+  pendingMetrics = {query, promise};
+  return promise;
+}
+async function inspect(id, background = false) {
+  if (background && (inspecting || (metricCache?.ended && Date.now() - metricCache.updated < 30000))) return;
   const seq = ++inspection;
-  const j = await api("/jobs/" + id);
-  if (selected !== id || seq !== inspection) return;
+  inspecting = seq;
+  const current = () => selected === id && inspection === seq;
+  const attempt = +$("attempt").value || 0;
+  const cache = metricCache?.id === id && metricCache.attempt === attempt ? metricCache : null;
+  const since = cache && cache.samples.length < 240 ? cache.samples.at(-1)?.elapsed : null;
+  const query = "/jobs/" + id + "/metrics?attempt=" + attempt +
+    (since == null ? "" : "&after_elapsed=" + since);
+  // Load the console and controls independently of the slower history query.
+  const metrics = readMetrics(query);
+  try {
+    const j = await api("/jobs/" + id);
+    if (!current()) return;
+    $("detailNote").textContent = "";
+    $("reloadJob").hidden = true;
+    renderDetail(id, j);
+    const number = +$("attempt").value || j.attempt;
+    if (number !== j.attempt) {
+      api("/jobs/" + id + "/files?attempt=" + number).then(files => {
+        if (current()) renderJobFiles(id, files);
+      }).catch(() => {
+        if (current()) $("jobFiles").textContent = "Files unavailable. Retrying…";
+      });
+    }
+    // The next timer tick can update the console while sharing this chart request.
+    inspecting = 0;
+    let m = await metrics;
+    if (!current()) return;
+    if (!m || m.attempt !== number || (cache && cache.number !== number && since != null)) {
+      metricCache = null;
+      $("detailNote").textContent = "Metrics unavailable. Retrying…";
+      $("reloadJob").hidden = false;
+      return;
+    }
+    if (since != null && cache.number === number && m.samples.length < 180 &&
+        (!m.samples.length || m.samples[0].elapsed > since)) {
+      if (!m.samples.length) {
+        cache.ended = j.ended;
+        cache.updated = Date.now();
+        return;
+      }
+      m = {...m, samples: cache.samples.concat(m.samples)};
+    }
+    metricCache = {id, attempt, number, samples:m.samples, ended:j.ended, updated:Date.now()};
+    measurements(m, j);
+  } catch (error) {
+    if (!current()) return;
+    $("detailNote").textContent = "Couldn’t refresh this job. " + error.message + " Retrying automatically.";
+    $("reloadJob").hidden = false;
+  } finally {
+    if (inspecting === seq) inspecting = 0;
+  }
+}
+function renderDetail(id, j) {
   if ($("attempt").dataset.current !== String(j.attempt)) {
     $("attempt").dataset.current = j.attempt;
     $("attempt").innerHTML =
@@ -1057,15 +1169,10 @@ async function inspect(id) {
       " · " +
       date(chosen.started) +
       " · " +
-      duration((chosen.ended || data.now) - chosen.started) +
+      duration((chosen.ended || fleetTime()) - chosen.started) +
       (chosen.ended ? " · " + chosen.state : " · active")
     : "Waiting for execution";
   if (!$("searchLog").hidden) loadLog(id);
-  const m = await api("/jobs/" + id + "/metrics?attempt=" + number);
-  if (number !== j.attempt)
-    j.files = await api("/jobs/" + id + "/files?attempt=" + number);
-  if (selected !== id || seq !== inspection) return;
-  measurements(m, j);
   const log = $("log");
   const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 15;
   $("title").textContent = j.name;
@@ -1185,9 +1292,12 @@ async function inspect(id) {
     };
   };
   $("download").hidden = !j.inline || number !== j.attempt;
+  renderJobFiles(id, number === j.attempt ? j.files : []);
+}
+function renderJobFiles(id, files) {
   const list = $("jobFiles");
-  const html = j.files?.length
-    ? "<h3>R2 files</h3>" + j.files.map((f) => fileRow(f, id)).join("")
+  const html = files?.length
+    ? "<h3>R2 files</h3>" + files.map((f) => fileRow(f, id)).join("")
     : "";
   if (list.innerHTML !== html) list.innerHTML = html;
 }
@@ -1435,7 +1545,11 @@ $("hooks").onclick = async () => {
 
 // Validate the saved key before displaying the fleet. Only an explicit login
 // can save a new key, so an in-flight refresh cannot undo another tab's logout.
+$("connectAgain").onclick = () => refresh();
+$("changeKey").onclick = signOut;
 token = savedKey();
+$("login").hidden = !!token;
+$("connecting").hidden = !token;
 if (token) {
   remembered = true;
   refresh();

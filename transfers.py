@@ -70,7 +70,21 @@ def upload(
                     "File changed during source lookup. Retry with a stable archive."
                 )
         body["reuse_sha256"] = fingerprint.hexdigest()
-    meta = client.call(route, body)
+
+    # Only worker uploads have a unique (job, attempt, kind, name). Retrying a
+    # source registration could allocate a second, unrelated billable object.
+    def step(operation, stage):
+        try:
+            return retry(operation, check)
+        except (OSError, http.client.HTTPException) as error:
+            error.upload_stage = stage
+            raise
+
+    meta = (
+        step(lambda: client.call(route, body), "registration")
+        if job
+        else client.call(route, body)
+    )
     if meta.get("reused"):
         return meta if return_info else meta["id"]
     endpoint = "/uploads/" + meta["id"]
@@ -100,12 +114,14 @@ def upload(
                 ) as res:
                     return res.headers["ETag"]
 
-            parts.append(retry(send, check))
+            parts.append(step(send, f"part {len(parts) + 1}"))
             progress(f.tell(), size)
         if f.read(1):
             raise ValueError("File changed during upload")
     manifest = {"parts": parts, "sha256": digest.hexdigest(), "lease": lease}
-    oid = retry(lambda: client.call(endpoint + "/complete", manifest), check)["id"]
+    oid = step(lambda: client.call(endpoint + "/complete", manifest), "completion")[
+        "id"
+    ]
     if return_info:
         return {"id": oid, "reused": False, "reuse_until": meta.get("reuse_until")}
     return oid

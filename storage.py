@@ -260,6 +260,25 @@ class Store:
                 attempt = c.execute(
                     "SELECT attempt FROM jobs WHERE id=?", (job,)
                 ).fetchone()[0]
+                # The response can be lost after R2 and SQLite both committed.
+                # Resume only this lease's pending object, before charging quota.
+                existing = c.execute(
+                    "SELECT * FROM objects WHERE job=? AND kind=? AND name=?",
+                    (job, body.kind, f"{attempt}/{body.name}"),
+                ).fetchone()
+                if existing:
+                    if (
+                        existing["state"] != "pending"
+                        or existing["owner"] != owner
+                        or existing["size"] != body.size
+                        or existing["attempt"] != attempt
+                    ):
+                        raise HTTPException(409, "File already registered")
+                    if not existing["upload"] and body.size:
+                        raise HTTPException(
+                            503, "Upload registration in progress. Retry shortly."
+                        )
+                    return {"id": existing["id"], "part_size": PART}
                 n, total = c.execute(
                     "SELECT count(*),coalesce(sum(size),0) FROM objects WHERE job=? AND kind!='source'",
                     (job,),
@@ -299,7 +318,12 @@ class Store:
                 upload = None
         except ERRORS:
             with transaction() as (c, _):
-                c.execute("UPDATE objects SET state='deleting' WHERE id=?", (oid,))
+                # Keep the cleanup record, but free the attempt's filename so
+                # the next registration can use a fresh R2 object key.
+                c.execute(
+                    "UPDATE objects SET state='deleting',name=id,size=0 WHERE id=?",
+                    (oid,),
+                )
             raise
         with transaction() as (c, now):
             reuse_until = now + reuse_hours * 3600 if reuse_hours else None
@@ -325,7 +349,7 @@ class Store:
                          AND (j.ended IS NULL OR j.replayable=1))) OR
                   (kind!='source' AND NOT EXISTS (SELECT 1 FROM jobs j
                     WHERE j.ended IS NULL AND json_extract(j.spec,'$.input_artifact')=objects.id)
-                    AND job IN (SELECT id FROM jobs WHERE ended IS NOT NULL AND
+                    AND EXISTS (SELECT 1 FROM jobs WHERE id=objects.job AND ended IS NOT NULL AND
                     (objects.state='pending' OR ended<?))))""",
                 (now - DAY, now, now, now - self.days * DAY),
             )
@@ -470,6 +494,7 @@ def register(
     uploader,
     validate_upload,
     error_model,
+    snapshot,
 ):
     async def storage_error(request, exc):
         log.warning("R2 operation failed (%s)", type(exc).__name__)
@@ -493,7 +518,7 @@ def register(
     @app.get("/storage")
     def summary(who=reader):
         """Check backend and byte limits before encoding a project. On R2, use /sources for multipart upload."""
-        with transaction() as (c, _):
+        with snapshot() as (c, _):
             return {
                 **store.summary(c),
                 "inline_archive_limit": projects.INLINE_ARCHIVE,
@@ -505,7 +530,7 @@ def register(
         store.require()
         if offset < 0 or len(q) > 1024:
             raise HTTPException(422, "Invalid search")
-        with transaction() as (c, _):
+        with snapshot() as (c, _):
             rows = c.execute(
                 """SELECT o.id,coalesce(o.display,o.name) AS name,o.attempt,o.job,o.kind,o.size,o.pinned,
                     coalesce(json_extract(j.spec,'$.untrusted'),0) AS untrusted,
@@ -537,7 +562,7 @@ def register(
             raise HTTPException(
                 422, "Use a nonnegative source offset within the integer range."
             )
-        with transaction() as (c, now):
+        with snapshot() as (c, now):
             rows = c.execute(
                 """SELECT id,coalesce(display,name) AS name,size,sha256,created,reuse_until
                    FROM objects WHERE """
@@ -666,7 +691,7 @@ def register(
 
     @app.get("/jobs/{uid}/files/{oid}")
     def download(uid: str, oid: str, who=reader):
-        with transaction() as (c, _):
+        with snapshot() as (c, _):
             r = c.execute(
                 "SELECT * FROM objects WHERE id=? AND job=? AND kind!='source' AND state='ready'",
                 (oid, uid),

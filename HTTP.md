@@ -4,13 +4,21 @@
 
 GET /fleet returns coordinator_version, release (latest stable version, digest and check time if known), draining and pending_uploads. Worker entries include the last worker_version, managed_updates support and update state. Older workers can report an empty version. Poll clients must wait for worker_versions before sending those fields.
 
-- POST /workers/{uid}/update with `{"version":"0.6.21"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
+- POST /workers/{uid}/update with `{"version":"0.6.22"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
 - DELETE /workers/{uid}/update cancels a queued or draining update or clears a failure. It returns 409 once installation has begun.
 - POST /maintenance with `{"drain":true}` stops new leases across the fleet. Running work continues. Send `{"drain":false}` to resume. This admin setting clears when the coordinator restarts.
+
+## Lightweight dashboard reads
+
+In 0.6.22, `GET /fleet?compact=true` returns the same workers and counters with only `id` and `state` for each job. Omit the flag for full summaries. Fetch the visible page from `GET /jobs`. For a running job, request detail and metrics independently so console updates can continue during chart loading.
+
+Start with `GET /jobs/{uid}/metrics?attempt=1`, then supply `after_elapsed` with the last sample’s elapsed seconds. The response contains up to `points` strictly newer samples in increasing elapsed order. Start over when the attempt changes. Omit the cursor to refresh the sampled history. A busy database can return 503 with code `database_busy`. Check history before repeating any submission.
 
 ## Project transfers and heartbeats
 
 Starting with 0.6.21, workers send a paused first `POST /poll` to negotiate capabilities. When the coordinator advertises `deferred_bundles: true`, include that flag on subsequent polls. An inline assignment then contains `deferred_bundle: true` and an empty `bundle`. Register the lease immediately and keep polling with the active job while a separate task downloads its project.
+
+When a 0.6.22 coordinator advertises `compact_heartbeats: true`, a worker can omit an unchanged `log` after the coordinator acknowledges it. Send a full tail after a poll failure and always include the final log. If polling stalls for eight seconds, a separate worker thread can send `POST /renew` with `{"active":{"JOB_ID":"LEASE"}}` using the same worker credential. It only extends matching live leases. The response lists `keep` IDs and `terminate` grace periods. It cannot assign new work or resurrect expired leases.
 
 The assigned worker sends `POST /jobs/{uid}/bundle` with its worker credential and a JSON body containing the current `lease`. The response contains the original archive bytes. Verify `Content-Length` and `X-Orchard-SHA256` before unpacking. An expired, cancelled, finished or mismatched lease returns HTTP 409. R2 sources continue to use the existing download flow.
 
@@ -126,7 +134,7 @@ Orchard 0.6.11 Python waits reattach to the same job up to three times after a d
 
 ### Recover from an interrupted result read
 
-The 0.6.13 Python SDK retries `status` and `artifacts` after connection failures, read timeouts, incomplete HTTP reads and HTTP 502, 503 or 504. It waits 0.5, 1.5 and 3 seconds before retrying the same GET. An HTTP response with `Retry-After` ends immediate retries. The wait stream has its own retry budget. A failed result read does not justify resubmitting a job. If a submission response is lost, check job history before issuing another POST.
+The 0.6.22 Python SDK retries `status`, `metrics`, `log_page` and `artifacts` after connection failures, read timeouts, incomplete HTTP reads and HTTP 500, 502, 503 or 504. Wait streams also retry HTTP 500. It waits 0.5, 1.5 and 3 seconds before retrying the same GET. An HTTP response with `Retry-After` ends immediate retries. The wait stream has its own retry budget. A failed result read does not justify resubmitting a job. If a submission response is lost, check job history before issuing another POST.
 
 For an interrupted R2 transfer, request a fresh URL for the same file ID. Resume from the number of bytes already saved and check the returned byte range, total size and SHA-256. See [R2 download recovery](R2.md#download-recovery).
 
@@ -140,7 +148,7 @@ curl -sS "$ORCHARD_URL/jobs/$JOB_ID" -H "Authorization: Bearer $ORCHARD_KEY"
 curl -sS "$ORCHARD_URL/jobs/$JOB_ID/logs?after=0" -H "Authorization: Bearer $ORCHARD_KEY"
 ```
 
-Use `records[].text` to read indexed console output. Unfiltered pages also include `chunks` as an array of plain strings. Omit `after` on the first request to see a snapshot of the job's rolling `log` when no records exist. In that case `tail_only: true` means the cursor has not advanced. Display the snapshot in place. Pass `after=0` to start indexed replay and `records_only=true` to omit the extra text array.
+Use `records[].text` to read indexed console output. Unfiltered pages also include `chunks` as an array of plain strings. On a running job, `live_tail` contains the latest nonempty heartbeat snapshot. When you omit `after` and the index is empty or a shorter prefix of the first attempt, `tail_only: true` indicates that `chunks` contains a snapshot. Replace this text in place. Only indexed `records` advance `next`. Pass `after=0` to start indexed replay and `records_only=true` to omit the extra text array.
 
 Job detail and lists expose `memory_warning` while a running attempt exceeds its RAM reservation. The object contains a stable event ID, job ID, attempt, sample time, RSS and reserved bytes, ratio and suggested action. It is a snapshot at warning time. For the latest sample, request `GET /jobs/{uid}/metrics?points=2`. Read `GET /jobs/{uid}/logs?warnings_only=true&after=0` to replay typed events in `records[].warning`. Resume with the numeric log cursor `next`. A log record is historical and may refer to a previous attempt. [How to respond](AGENT.md#respond-to-high-memory-use).
 

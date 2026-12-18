@@ -67,21 +67,27 @@ class Journal:
                     continue
                 source.seek(self.offset)
                 lines = []
+                ends = []
                 while (
                     len(lines) < 256
                     and source.tell() < self.size
                     and source.tell() - self.offset < 512 * 1024
                 ):
                     lines.append(json.loads(source.readline()))
+                    ends.append(source.tell())
                 try:
                     response = self.client.call(
                         "/jobs/" + self.job["id"] + "/logs",
                         {"lease": self.job["lease"], "offset": index, "records": lines},
                     )
-                    if response["offset"] != index + len(lines):
+                    # The previous request may have committed before its reply
+                    # was lost. This retry may also contain newer log records.
+                    # Advance only over the acknowledged prefix.
+                    count = response["offset"] - index
+                    if not 0 < count <= len(lines):
                         return
                     index = response["offset"]
-                    self.offset = source.tell()
+                    self.offset = ends[count - 1]
                     failures = 0
                 except (OSError, ValueError, http.client.HTTPException) as exc:
                     if isinstance(exc, urllib.error.HTTPError):

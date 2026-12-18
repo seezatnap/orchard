@@ -29,6 +29,12 @@ def diagnose(phase, status, log, timeout=None, *, restricted=False):
                 "The worker stopped renewing its lease.",
                 "Check worker connectivity and sleep settings. Verify any side effects before rerunning.",
             )
+        if "R2 upload failed for " in log:
+            return result(
+                "output_failed",
+                "Orchard could not save all output files.",
+                "Check saved files before rerunning. The console identifies the affected file and upload step. For HTTP 5xx check coordinator and storage availability.",
+            )
         if "space" in log.lower():
             return result(
                 "scratch_space",
