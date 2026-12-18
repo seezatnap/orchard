@@ -363,6 +363,27 @@ class Archives(unittest.TestCase):
                 self.assertIsNone(retry["result"])
                 self.assertIn("rejected output ZIP", retry["log"])
 
+    def test_configured_aliases_and_unsafe_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alias = Path(tmp) / "key-alias"
+            target = Path(tmp) / "credential"
+            target.write_text("inert")
+            alias.symlink_to(target)
+            with (
+                patch.dict(os.environ, {"ORCHARD_KEY_FILE": str(alias)}),
+                self.assertRaisesRegex(projects.InvalidProject, "credential"),
+            ):
+                projects.inspect_project(io.BytesIO(zipped({"credential": b"inert"})))
+            with io.BytesIO() as stream:
+                with zipfile.ZipFile(stream, "w") as archive:
+                    info = zipfile.ZipInfo(str(target))
+                    info.external_attr = 0o120777 << 16
+                    archive.writestr(info, b"other")
+                stream.seek(0)
+                with self.assertRaises(projects.InvalidProject) as err:
+                    projects.inspect_project(stream)
+                self.assertNotIn(tmp, str(err.exception))
+
     def test_sensitive_projects_never_uploaded(self):
         client = Client("http://localhost", "fake")
         with tempfile.TemporaryDirectory() as tmp:

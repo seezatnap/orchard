@@ -712,6 +712,7 @@ def files(folder, project, limit):
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError("Expected a directory")
     total = count = 0
+    policy = projects.input_names() if project else None
     for root, dirs, names in os.walk(folder):
         if project:
             dirs[:] = [
@@ -725,7 +726,7 @@ def files(folder, project, limit):
             if f.is_symlink() or not f.is_file() or (project and name.startswith(".")):
                 continue
             if project:
-                projects.check_input(f.relative_to(folder).as_posix())
+                projects.check_input(f.relative_to(folder).as_posix(), policy=policy)
             count += 1
             total += f.stat().st_size
             if total > limit or count > 5000:

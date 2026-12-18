@@ -348,10 +348,11 @@ def package(args, tmp, limit, storage=None):
             selected.add(local(root, args.requirements))
         selected.update(dependencies(root, args))
         total = 0
+        policy = projects.input_names(args.key_file)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for path in sorted(selected):
                 rel = path.relative_to(root)
-                projects.check_input(rel.as_posix(), args.key_file)
+                projects.check_input(rel.as_posix(), policy=policy)
                 if not path.is_file() or path.is_symlink() or path == archive:
                     raise ValueError(
                         f"Refusing sensitive, hidden or non-regular path {rel}. Stage a clean project or narrow --include."

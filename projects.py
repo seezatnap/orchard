@@ -97,22 +97,30 @@ def relative(name):
     return str(p)
 
 
-def check_input(name, key_file=None):
+def input_names(key_file=None):
+    """Snapshot both configured names and symlink targets once per selection."""
+
+    def names(*paths):
+        return {
+            Path(name).name.casefold()
+            for path in paths
+            if path and str(path) != os.devnull
+            for name in (path, os.path.realpath(path))
+        }
+
+    return (
+        {"orchard.db"} | names(os.getenv("ORCHARD_DB")),
+        names(
+            key_file, os.getenv("ORCHARD_KEY_FILE"), os.getenv("ORCHARD_STORAGE_CONFIG")
+        ),
+    )
+
+
+def check_input(name, key_file=None, *, policy=None):
     """Apply only to selected project inputs, never job results."""
     path = PurePosixPath(relative(name))
     leaf = path.name.casefold()
-    databases = {"orchard.db"}
-    if os.getenv("ORCHARD_DB"):
-        databases.add(Path(os.environ["ORCHARD_DB"]).name.casefold())
-    private = {
-        Path(p).name.casefold()
-        for p in (
-            key_file,
-            os.getenv("ORCHARD_KEY_FILE"),
-            os.getenv("ORCHARD_STORAGE_CONFIG"),
-        )
-        if p and str(p) != os.devnull
-    }
+    databases, private = policy or input_names(key_file)
     if (
         any(part.startswith(".") for part in path.parts)
         or leaf in private
@@ -139,8 +147,9 @@ def checked_manifest(metadata):
         or not all(isinstance(p, str) for p in paths)
     ):
         return False
+    policy = input_names()
     for name in paths:
-        check_input(name)
+        check_input(name, policy=policy)
     return True
 
 
@@ -174,6 +183,7 @@ def inspect_project(
     result_zip=False,
 ):
     """Read every regular file, including checksums, before accepting the archive."""
+    policy = None if result_zip else input_names(key_file)
     names, seen = set(), {}
     count = total = 0
     free = (
@@ -202,7 +212,7 @@ def inspect_project(
         if path == "." or (directory and size):
             raise InvalidProject(f"Invalid archive entry {name[:160]!r}.")
         if not result_zip:
-            check_input(path, key_file)
+            check_input(path, policy=policy)
         parts = path.split("/")
         for n in range(1, len(parts) + 1):
             part = "/".join(parts[:n])
@@ -260,7 +270,7 @@ def inspect_project(
                             not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                         ):
                             raise InvalidProject(
-                                f"Unsupported ZIP entry {item.filename[:160]!r}.",
+                                f"Unsupported ZIP entry {relative(item.filename)[:160]!r}.",
                                 "Use unencrypted stored or deflated files without links.",
                             )
                         member(
@@ -280,7 +290,7 @@ def inspect_project(
                         for item in archive:
                             if not (item.isdir() or item.isreg()) or item.issparse():
                                 raise InvalidProject(
-                                    f"Unsupported tar entry {item.name[:160]!r}.",
+                                    f"Unsupported tar entry {relative(item.name)[:160]!r}.",
                                     "Use regular files and directories only. Remove links and special files.",
                                 )
                             member(
