@@ -4,9 +4,11 @@
 
 GET /fleet returns coordinator_version, release (latest stable version, digest and check time if known), draining and pending_uploads. Worker entries include the last worker_version, managed_updates support and update state. Older workers can report an empty version. Poll clients must wait for worker_versions before sending those fields.
 
-- POST /workers/{uid}/update with `{"version":"0.6.23"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
+- POST /workers/{uid}/update with `{"version":"0.6.24"}` pins the latest stable engine if newer than this worker. Only admins may queue updates. No URLs or executables are accepted. The worker must verify the release and report the running version before dispatch resumes. States are queued, draining, installing, current and failed.
 - DELETE /workers/{uid}/update cancels a queued or draining update or clears a failure. It returns 409 once installation has begun.
 - POST /maintenance with `{"drain":true}` stops new leases across the fleet. Running work continues. Send `{"drain":false}` to resume. This admin setting clears when the coordinator restarts.
+- POST /workers/{uid}/dispatch with `{"paused":true}` spins down one worker. Send `{"paused":false}` to resume. This admin setting persists across restarts. Active jobs and uploads continue. Targeted jobs wait in the queue. A local pause, update or fleet drain can still prevent dispatch.
+- Both fleet views report per-worker `dispatch_paused`, `running_jobs`, `stopping_jobs` and `awaiting_jobs`. The three counts are disjoint. Running includes setup and output delivery. An online worker with all three counts at zero has no outstanding attempts.
 
 ## Lightweight dashboard reads
 
@@ -22,7 +24,9 @@ When a 0.6.22 coordinator advertises `compact_heartbeats: true`, a worker can om
 
 The assigned worker sends `POST /jobs/{uid}/bundle` with its worker credential and a JSON body containing the current `lease`. The response contains the original archive bytes. Verify `Content-Length` and `X-Orchard-SHA256` before unpacking. An expired, cancelled, finished or mismatched lease returns HTTP 409. R2 sources continue to use the existing download flow.
 
-Upgrade both ends for this behavior. Older peers still transfer inline archives in the poll response. During a mixed rollout, stage large projects with `upload-source` and submit their source ID when R2 is available. A worker that loses contact for 60 seconds still stops its jobs. The coordinator expires leases after 90 seconds.
+Starting in 0.6.24, a coordinator advertises `hold_lease: true` during negotiation. A compatible worker echoes the flag on subsequent polls. Only assignments returned with `job.hold_lease: true` keep their reservation across a prolonged outage. The worker must continue reporting the attempt, including during uploads and completion retries. The execution timeout still applies. Earlier assignments retain the 60-second worker watchdog and 90-second lease.
+
+After 90 seconds without renewal a held job stays running with `awaiting_worker: true`. The same worker and lease can renew, poll or finish. A full poll from that worker omitting the overdue attempt marks it lost with `worker_attempt_missing`. A partial renewal cannot release it. A cancelled, finished or superseded attempt cannot be revived. Use a dedicated key per worker. Do not launch a second worker with the same key.
 
 ## Worker trust and job sensitivity
 
@@ -130,7 +134,7 @@ curl -NsS -H "Authorization: Bearer $ORCHARD_KEY" \
 
 Each `job.update` carries a JSON snapshot with state, attempt, queue reason, log tail and any active RAM warning. Use `memory_warning.id` to deduplicate. Updates can coalesce. For a complete log history use the log cursor. The last event is `job.finished` with full detail, `wait.timeout` with current detail, or `error` with the usual error envelope if access is revoked midstream. An interrupted connection without a final event is safe to reattach.
 
-Orchard 0.6.11 Python waits reattach to the same job up to three times after a dropped stream, connection timeout or HTTP 502, 503 or 504. Delays are 0.5, 1.5 and 3 seconds. The retry budget spans the entire wait. Authentication failures and HTTP responses with `Retry-After` return directly to the caller. A reattached stream can repeat the current snapshot.
+The Python client normally retries a dropped wait three times after 0.5, 1.5 and 3 seconds. Once the 0.6.24 client receives a running update with `hold_lease: true`, it keeps retrying the same wait every 10 seconds after those delays. Authentication failures and responses with `Retry-After` return directly to the caller. Reconnecting can repeat the current snapshot.
 
 ### Recover from an interrupted result read
 

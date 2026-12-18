@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 import time
+import zipfile
 from contextlib import closing
 from unittest.mock import patch
 
@@ -114,6 +115,169 @@ class Resilience(Coordinator):
             self.user.log_page(uid, after=page["next"])["chunks"], [" second"]
         )
 
+    def age_lease(self, uid):
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("UPDATE jobs SET expires=0 WHERE id=?", (uid,))
+
+    def test_spin_down_is_per_worker_and_survives_polls(self):
+        first = self.user.run("true", cpu=1, ram=1)
+        job = self.worker.call("/poll", self.poll)["job"]
+        node = self.user.status(first)["node"]
+        route = f"/workers/{node}/dispatch"
+
+        def machine():
+            return next(
+                k for k in self.user.fleet(compact=True)["keys"] if k["id"] == node
+            )
+
+        self.assertEqual(machine()["running_jobs"], 1)
+        for client in (self.user, self.worker):
+            self.rejected(403, client.call, route, {"paused": True})
+        self.rejected(
+            404, self.admin.call, "/workers/unused/dispatch", {"paused": True}
+        )
+        self.rejected(422, self.admin.call, route, {"paused": "false"})
+        for _ in range(2):
+            self.admin.call(route, {"paused": True})
+        pinned = self.user.run("true", target=node)
+        free = self.user.run("true")
+        progress = {first: {"lease": job["lease"], "log": "uploading"}}
+        reply = self.worker.call("/poll", dict(self.poll, active=progress))
+        self.assertIsNone(reply["job"])
+        self.assertEqual(reply["keep"], [first])
+        self.assertEqual(self.user.status(first)["log"], "uploading")
+        self.assertTrue(machine()["online"])
+        self.assertEqual(machine()["availability"], "paused")
+        self.assertIn("paused by an admin", self.user.status(pinned)["waiting"])
+        self.assertEqual(
+            self.issue("worker").call("/poll", self.poll)["job"]["id"], free
+        )
+        self.user.cancel(first)
+        self.assertEqual(machine()["stopping_jobs"], 1)
+        self.assertEqual(machine()["running_jobs"], 0)
+        self.worker.call("/finish/" + first, dict(progress[first], code=0))
+        self.assertEqual(machine()["stopping_jobs"], 0)
+        self.assertIsNone(self.worker.call("/poll", self.poll)["job"])
+        self.assertTrue(machine()["dispatch_paused"])
+        self.admin.call(route, {"paused": False})
+        self.assertIsNone(
+            self.worker.call("/poll", dict(self.poll, paused=True))["job"]
+        )
+        self.assertEqual(self.worker.call("/poll", self.poll)["job"]["id"], pinned)
+
+    def test_held_lease_reconciliation(self):
+        other = self.issue("worker")
+        self.assertTrue(self.worker.call("/poll", self.poll)["hold_lease"])
+        uid = self.user.run("true", cpu=2)
+        p = dict(self.poll, hold_lease=True)
+        job = self.worker.call("/poll", p)["job"]
+        self.assertTrue(job["hold_lease"])
+        lease = job["lease"]
+        finish = {"lease": lease, "log": "done", "code": 0}
+        self.age_lease(uid)
+        waiting = self.user.status(uid)
+        self.assertEqual(waiting["state"], "running")
+        self.assertTrue(waiting["awaiting_worker"])
+        self.assertEqual(self.user.fleet(compact=True)["keys"][0]["awaiting_jobs"], 1)
+        self.assertIn("reconnect", waiting["waiting"])
+        self.assertNotIn("lease", waiting)
+        self.assertTrue(
+            self.user.call(f"/jobs/{uid}/wait?timeout=0")["awaiting_worker"]
+        )
+        self.rejected(409, other.call, "/finish/" + uid, finish)
+        self.rejected(
+            409, self.worker.call, "/finish/" + uid, dict(finish, lease="wrong")
+        )
+        self.assertFalse(other.call("/poll", p)["job"])
+        self.assertFalse(self.worker.call("/renew", {"active": {}})["keep"])
+        self.assertFalse(self.worker.call("/renew", {"active": {uid: "wrong"}})["keep"])
+        self.assertEqual(
+            self.worker.call("/renew", {"active": {uid: lease}})["keep"], [uid]
+        )
+        self.assertFalse(self.user.status(uid).get("awaiting_worker"))
+        self.age_lease(uid)
+        self.worker.call("/finish/" + uid, finish)
+        self.rejected(409, self.worker.call, "/finish/" + uid, finish)
+        self.assertEqual(self.user.status(uid)["state"], "succeeded")
+
+    def test_missing_cancelled_and_revoked_held_attempts(self):
+        p = dict(self.poll, hold_lease=True)
+        for action in ("missing", "cancel", "revoke"):
+            uid = self.user.run("true")
+            job = self.worker.call("/poll", p)["job"]
+            self.age_lease(uid)
+            if action == "missing":
+                self.worker.call("/poll", p)
+                self.assertEqual(
+                    self.user.status(uid)["failure"]["code"], "worker_attempt_missing"
+                )
+            elif action == "cancel":
+                self.user.cancel(uid)
+            else:
+                node = self.user.status(uid)["node"]
+                self.admin.call("/keys/" + node, method="DELETE")
+            self.assertEqual(
+                self.user.status(uid)["state"],
+                "cancelled" if action == "cancel" else "lost",
+            )
+            self.rejected(
+                401 if action == "revoke" else 409,
+                self.worker.call,
+                "/finish/" + uid,
+                {"code": 0, "lease": job["lease"], "log": "late"},
+            )
+
+    def test_worker_keeps_finished_result_until_handshake(self):
+        uid = self.user.run('echo saved > "$ORCHARD_OUTPUT/result"')
+        call = self.worker.call
+        stop = threading.Event()
+        offline = threading.Event()
+        resume = threading.Event()
+        deliveries = []
+
+        def simulate(path, body):
+            if path == "/finish/" + uid:
+                deliveries.append(body["result"])
+                offline.set()
+            if offline.is_set() and not resume.is_set():
+                raise TimeoutError()
+            return call(path, body)
+
+        with (
+            patch.object(worker, "LEASE_WATCHDOG_SECONDS", 0.3),
+            patch.object(self.worker, "call", side_effect=simulate),
+        ):
+            thread = threading.Thread(
+                target=worker.serve,
+                args=(
+                    dict(self.policy, path="/usr/bin:/bin"),
+                    self.worker,
+                    stop,
+                    threading.Event(),
+                    0.1,
+                ),
+            )
+            thread.start()
+            try:
+                self.assertTrue(offline.wait(6))
+                time.sleep(0.9)
+                self.age_lease(uid)
+                self.assertTrue(self.user.status(uid)["awaiting_worker"])
+                resume.set()
+                detail = self.user.call(f"/jobs/{uid}/wait?timeout=8")
+                self.assertEqual(detail["state"], "succeeded", detail)
+                self.assertEqual(detail["attempt"], 1)
+                self.assertEqual(len(deliveries), 2)
+                self.assertEqual(deliveries[0], deliveries[1])
+                path = self.dir / "result.zip"
+                self.user.download(uid, path)
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(archive.read("result"), b"saved\n")
+            finally:
+                stop.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+
     def test_renew_during_stall_and_watchdog_reconnect(self):
         for fallback in (True, False):
             with self.subTest(fallback=fallback):
@@ -149,7 +313,11 @@ class Resilience(Coordinator):
                     compact.set()
                     time.sleep(2.25)
                     raise TimeoutError()
-            return call(path, body)
+            result = call(path, body)
+            if path == "/poll" and not fallback:
+                # Legacy coordinators must still trigger the old watchdog.
+                result.pop("hold_lease", None)
+            return result
 
         with (
             patch.object(threading, "excepthook") as errors,

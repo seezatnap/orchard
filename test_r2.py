@@ -100,6 +100,65 @@ class R2(Coordinator):
         self.assertEqual(j["state"], expected, j["log"])
         return j
 
+    def test_upload_waits_for_worker_reconciliation_after_lost_response(self):
+        import threading
+
+        import worker
+
+        uid = self.user.run('echo checkpoint > "$ORCHARD_OUTPUT/data"')
+        p = {
+            "host": "ci",
+            "cpu": 2,
+            "ram": 4,
+            "gpu": False,
+            "active": {},
+            "r2": True,
+            "hold_lease": True,
+        }
+        job = self.worker.call("/poll", p)["job"]
+        run = worker.Run(job, dict(p, path="/usr/bin:/bin"))
+        registered = threading.Event()
+        stop = threading.Event()
+        call = self.worker.call
+        ids = []
+
+        def interrupt(path, body):
+            result = call(path, body)
+            if path.endswith("/uploads"):
+                ids.append(result["id"])
+                if len(ids) == 1:
+                    registered.set()
+                    raise TimeoutError()
+            return result
+
+        with (
+            patch.object(self.worker, "call", side_effect=interrupt),
+            patch("transfers.time"),
+        ):
+            thread = threading.Thread(
+                target=run.run,
+                args=(self.worker, stop, threading.Semaphore(), threading.Semaphore()),
+            )
+            thread.start()
+            try:
+                self.assertTrue(registered.wait(5))
+                with self.transaction() as (db, _):
+                    db.execute("UPDATE jobs SET expires=0 WHERE id=?", (uid,))
+                self.assertFalse(run.done.wait(0.5))
+                self.assertEqual(len(ids), 1)
+                self.assertTrue(self.user.status(uid)["awaiting_worker"])
+                reply = call("/poll", dict(p, active={uid: run.progress()}))
+                run.reconcile(uid in reply["keep"])
+                self.assertTrue(run.done.wait(8))
+            finally:
+                stop.set()
+                thread.join(5)
+        self.assertEqual(ids, [ids[0], ids[0]])
+        self.assertEqual(self.user.status(uid)["state"], "succeeded")
+        dest = self.dir / "checkpoint"
+        self.user.download_file(uid, ids[0], dest)
+        self.assertEqual(dest.read_text(), "checkpoint\n")
+
     def test_checkpoint_retry_after_lost_registration_and_console_failure(self):
         import io
         import threading

@@ -155,6 +155,8 @@ class Run:
         self.killed_proc = None
         self.lock = threading.Lock()
         self.done = threading.Event()
+        self.confirmed = threading.Event()
+        self.disowned = threading.Event()
         self.upload_error = ""
         self.cancelled = threading.Event()
         self.execution_timeout = False
@@ -163,6 +165,24 @@ class Run:
         self.metrics = None
         self.journal = None
         self.terminating = False
+
+    def reconcile(self, keep, grace=None):
+        if not keep:
+            self.disowned.set()
+            self.kill("\nLease no longer active")
+        elif grace is not None:
+            self.terminate(grace)
+        self.confirmed.set()
+
+    def wait_for_lease(self, stop):
+        """Wait for the polling thread to verify this attempt, outside the command timeout."""
+        if not self.j.get("hold_lease"):
+            return True
+        self.confirmed.clear()
+        while not stop.is_set() and not self.disowned.is_set():
+            if self.confirmed.wait(0.25):
+                return not self.disowned.is_set() and not stop.is_set()
+        return False
 
     def progress(self):
         return {
@@ -514,6 +534,10 @@ class Run:
                 if kind != "log":
                     self.check()
 
+            def reconnect():
+                if not self.wait_for_lease(stop):
+                    raise ValueError("Worker stopped or lease no longer active")
+
             try:
                 size = path.stat().st_size
                 if size > limits["file_limit"]:
@@ -522,7 +546,16 @@ class Run:
                     )
                 progress(0, size)
                 with uploads:
-                    transfers.upload(client, path, name, kind, self.j, check, progress)
+                    transfers.upload(
+                        client,
+                        path,
+                        name,
+                        kind,
+                        self.j,
+                        check,
+                        progress,
+                        reconnect=reconnect,
+                    )
             except (
                 OSError,
                 http.client.HTTPException,
@@ -569,7 +602,14 @@ class Run:
                 remote = self.j.get("storage", {}).get("backend") == "r2"
                 self.log_path = parent / "console.jsonl"
                 if self.j.get("observations"):
-                    self.journal = Journal(self.log_path, client, self.j)
+                    self.journal = Journal(
+                        self.log_path,
+                        client,
+                        self.j,
+                        reconnect=(lambda: self.wait_for_lease(stop))
+                        if self.j.get("hold_lease")
+                        else None,
+                    )
                 try:
                     code = self.execute(work, out, client)
                     failed = bool(
@@ -653,11 +693,13 @@ class Run:
                 self.upload_error = str(e)
             except (OSError, ValueError, http.client.HTTPException) as e:
                 self.upload_error = str(e)
+            if not self.wait_for_lease(stop):
+                return
             stop.wait(delay)
             delay = min(30, delay * 2)
 
 
-WORKER_VERSION = "0.6.23"
+WORKER_VERSION = "0.6.24"
 
 
 def load_engine(request, directory):
@@ -809,10 +851,7 @@ def _connected(policy, client, shutdown, paused, interval, draining, failed, exp
                 if finished.is_set() or stop.is_set():
                     return
                 for uid, run in active.items():
-                    if uid not in reply["keep"]:
-                        run.kill("\nLease no longer active")
-                    elif uid in reply["terminate"]:
-                        run.terminate(reply["terminate"][uid])
+                    run.reconcile(uid in reply["keep"], reply["terminate"].get(uid))
                 if all(uid in reply["keep"] for uid in active):
                     last = max(last, now)
             except (OSError, ValueError, http.client.HTTPException, KeyError) as exc:
@@ -821,12 +860,26 @@ def _connected(policy, client, shutdown, paused, interval, draining, failed, exp
                 finished.wait(2)
 
     def guard():
+        waiting = False
         while not finished.wait(0.25):
             if shutdown.is_set() or stop.is_set():
                 break
             if running and time.monotonic() - last > LEASE_WATCHDOG_SECONDS:
+                attempts = list(running.values())
+                if any(r.j.get("hold_lease") for r in attempts):
+                    if not waiting:
+                        print(
+                            "Connection error: Waiting for coordinator. Holding active jobs and results.",
+                            flush=True,
+                        )
+                    waiting = True
+                    for run in attempts:
+                        if not run.j.get("hold_lease"):
+                            run.kill("\nDisconnected")
+                    continue
                 expired.set()
                 break
+            waiting = False
         else:
             return
         stop.set()
@@ -884,6 +937,8 @@ def _connected(policy, client, shutdown, paused, interval, draining, failed, exp
                 )
                 negotiating = False
                 capabilities = {"projects": True} if reply.get("projects") else {}
+                if reply.get("hold_lease"):
+                    capabilities["hold_lease"] = True
                 if reply.get("deferred_bundles"):
                     capabilities["deferred_bundles"] = True
                 if reply.get("artifact_inputs"):
@@ -905,10 +960,9 @@ def _connected(policy, client, shutdown, paused, interval, draining, failed, exp
                     )
                 last = time.monotonic()
                 for uid, run in running.items():
-                    if uid in reply.get("terminate", {}):
-                        run.terminate(reply["terminate"][uid])
-                    elif uid not in reply["keep"]:
-                        run.kill("\nCancelled")
+                    run.reconcile(
+                        uid in reply["keep"], reply.get("terminate", {}).get(uid)
+                    )
                 j = reply["job"]
                 update = reply.get("update")
                 if (

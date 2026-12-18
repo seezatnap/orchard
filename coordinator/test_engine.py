@@ -230,7 +230,8 @@ class Engine(unittest.TestCase):
         self.stop(proc)
 
     def test_restart_with_active_worker(self):
-        """Exercise a brief coordinator handoff and a worker drain on the same lease."""
+        """Preserve an overdue attempt and an admin pause across a coordinator restart."""
+        import sqlite3
         import time
 
         proc, msg = self.start()
@@ -289,9 +290,14 @@ class Engine(unittest.TestCase):
                     time.sleep(0.1)
                 pid = marker.read_text().strip()
                 self.assertTrue(pid.isdigit())
+                self.assertTrue(call("/jobs/" + job)["hold_lease"])
+                call(f"/workers/{key['id']}/dispatch", {"paused": True})
                 print("drain", file=runner.stdin, flush=True)
                 start = time.monotonic()
                 self.stop(proc)
+                with sqlite3.connect(self.config["database"]) as db:
+                    db.execute("UPDATE jobs SET expires=0 WHERE id=?", (job,))
+                db.close()
                 time.sleep(3)
                 proc, msg = self.start()
                 self.assertEqual(msg["kind"], "ready", msg)
@@ -300,6 +306,8 @@ class Engine(unittest.TestCase):
                     flush=True,
                 )
                 self.assertEqual(call("/jobs/" + job)["state"], "running")
+                node = next(k for k in call("/fleet")["keys"] if k["id"] == key["id"])
+                self.assertTrue(node["dispatch_paused"])
                 next_id = call("/jobs", {"command": "true", "cpu": 1, "ram": 1})["id"]
                 release.touch()
                 result = call(f"/jobs/{job}/wait?timeout=15")

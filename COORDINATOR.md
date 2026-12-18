@@ -10,7 +10,11 @@ The coordinator checks [GitHub Releases](https://github.com/seezatnap/orchard/re
 
 This updates the Python job engine under the existing worker account. The local launcher, Keychain, account, GPU settings and service stay in place. The coordinator stores the selected version and digest. After a worker restart the launcher may need to fetch the pinned engine again. Worker downloads use GitHub's public release metadata and check the pinned SHA-256 independently. Restricted workers and root processes cannot switch engines. Set ORCHARD_WORKER_UPDATES=0 in the worker process environment to disable managed updates. Use the [manual updater](OPERATIONS.md#upgrade-from-an-earlier-release) for app or service changes.
 
-**Update the coordinator** · Choose **Drain fleet** before restarting. New submissions queue while running jobs and uploads finish. When the count reaches zero, check for transfers, back up the database and quit the app. Dispatch resumes on startup or when you choose **Resume dispatch**. Do not restart during active work. The worker watchdog can terminate jobs if startup stalls.
+**Spin down one worker** · In Fleet, select **Spin down** on a machine. It stays connected and finishes jobs and uploads. Its card shows how many jobs are running, stopping or awaiting reconnection. Wait for all three counts to reach zero before removing it. Check the queue first because revoking a key cancels jobs pinned to that worker. Choose **Resume** to allow assignments again. This setting survives a restart and works with older workers.
+
+**Drain fleet** pauses new assignments across all machines. Agents can still submit jobs. Running work and uploads continue. **Resume dispatch** or a coordinator restart clears the fleet pause. Machines you spun down individually stay paused.
+
+**Update the coordinator** · For the first upgrade to 0.6.24, drain the fleet and wait for jobs and transfers to finish. Back up the database and keep the existing credentials and address. Upgrade workers next. Only new jobs with `hold_lease: true` can wait through a longer coordinator outage. Keep their worker processes running. Check [reconnection behavior](OPERATIONS.md#reconnecting-to-the-fleet) before later upgrades.
 
 ## Enroll external workers
 

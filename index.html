@@ -117,7 +117,11 @@
             <h2>Machines</h2>
             <span id="machineCount" class="count"></span
             ><span class="push faint" id="reservations">Scheduling reservations</span>
-            <button class="push" id="maintenance" hidden>Drain fleet</button>
+            <div class="push" id="dispatchControls" hidden>
+              <button id="maintenance" aria-describedby="drainTip">Drain fleet</button>
+              <button id="drainHelp" aria-label="How fleet draining works" aria-describedby="drainTip">?</button>
+              <span id="drainTip" role="tooltip" hidden>Pauses new assignments across all workers. Running jobs and uploads continue. You can still submit jobs. They queue until you resume dispatch or restart the coordinator. Workers you spun down individually stay paused.</span>
+            </div>
           </div>
           <div id="nodes"></div>
         </section>

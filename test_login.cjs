@@ -44,6 +44,32 @@ async function tab(storage, status = 200) {
       await element("login").onsubmit({preventDefault(){}});
     }};
 }
+test("worker dispatch shows counts and only admins can pause and resume one worker", async () => {
+  const {context, element} = await tab(new Map());
+  const k = {role:"worker",id:"abc",name:"mac",running_jobs:2,stopping_jobs:1,dispatch_paused:false};
+  assert.equal(context.workerDispatch({},true),"");
+  assert.match(context.workerDispatch(k,false), /2 jobs running · 1 stopping/);
+  assert.doesNotMatch(context.workerDispatch(k,false), /button/);
+  assert.match(context.workerDispatch(k,true), /Spin down/);
+  vm.runInContext('data = {admin:true,keys:['+JSON.stringify(k)+']}', context);
+  const calls = [];
+  context.api = async (path,body) => {calls.push([path,body.paused]);};
+  context.refresh = async () => {};
+  context.confirm = () => true;
+  for (const action of ["pause", "resume"]) {
+    await element("nodes").onclick({target:{dataset:{dispatch:"abc",action}}});
+  }
+  assert.deepEqual(calls,[["/workers/abc/dispatch",true],["/workers/abc/dispatch",false]]);
+  Object.assign(k,{dispatch_paused:true,running_jobs:0,stopping_jobs:0});
+  assert.match(context.workerDispatch(k,true), /0 jobs running.*Resume.*No active jobs/);
+  k.awaiting_jobs = 1;
+  assert.doesNotMatch(context.workerDispatch(k,true), /No active jobs/);
+  const help = element("drainHelp");
+  help.onfocus();
+  assert.equal(element("drainTip").hidden,false);
+  help.onblur();
+  assert.equal(element("drainTip").hidden,true);
+});
 test("GPU reserve controls are admin-only and send integer host budgets", async () => {
   const {context, element} = await tab(new Map());
   const k = {id:"abc", name:"gpu", gpu:true, cpu:24, ram:52};

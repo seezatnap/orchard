@@ -24,7 +24,7 @@ def request(client, url, body=None, headers=None, *, timeout=90):
     return client.http.open(req, timeout=timeout)
 
 
-def retry(operation, check):
+def retry(operation, check, reconnect=None):
     for attempt in range(5):
         check()
         try:
@@ -36,6 +36,8 @@ def retry(operation, check):
                     raise
             if attempt == 4:
                 raise
+            if reconnect:
+                reconnect()
             time.sleep(2**attempt)
 
 
@@ -48,6 +50,7 @@ def upload(
     check=lambda: None,
     progress=lambda done, total: None,
     *,
+    reconnect=None,
     reuse_hours=0,
     match_source=False,
     return_info=False,
@@ -75,7 +78,7 @@ def upload(
     # source registration could allocate a second, unrelated billable object.
     def step(operation, stage):
         try:
-            return retry(operation, check)
+            return retry(operation, check, reconnect)
         except (OSError, http.client.HTTPException) as error:
             error.upload_stage = stage
             raise

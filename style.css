@@ -984,4 +984,18 @@ small.overrun {
 }
 
 #maintenance { font-size:13px; padding:6px 10px; }
+#dispatchControls { position:relative; display:flex; align-items:center; gap:8px; }
+#drainHelp {
+  border-radius:50%; padding:0; width:24px; height:24px;
+  color:var(--green); font-size:14px; font-weight:650;
+}
+#drainTip {
+  position:absolute; z-index:5; right:0; top:calc(100% + 6px);
+  width:min(318px, 88vw); padding:12px 14px; border-radius:10px;
+  color:white; background:var(--ink); box-shadow:0 5px 18px #152f2924;
+  font-size:13px; line-height:1.5; font-weight:400;
+}
+.workerDispatch { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); font-size:13px; }
+.workerDispatch strong { font-weight:550; }
+.workerDispatch .reserve { margin:0 0 0 auto; flex:none; }
 #drainNotice { margin-top:14px; padding:12px 16px; color:#76520b; background:#fff3d9; border-radius:10px; }

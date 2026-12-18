@@ -219,6 +219,43 @@ class Monitoring(unittest.TestCase):
                 [call.args for call in stream.call_args_list], [("id",)] * 3
             )
 
+    def test_agent_reattaches_to_held_job_beyond_the_normal_budget(self):
+        client = Client("http://localhost", "test")
+        running = {
+            "id": "id",
+            "state": "running",
+            "attempt": 1,
+            "hold_lease": True,
+            "ended": None,
+            "log": "",
+        }
+        final = dict(running, ended=10, state="succeeded", hold_lease=False)
+
+        def disconnected():
+            yield running
+            raise ConnectionResetError()
+
+        errors = io.StringIO()
+        with (
+            patch.object(
+                client,
+                "_wait_stream",
+                side_effect=[
+                    disconnected(),
+                    TimeoutError(),
+                    TimeoutError(),
+                    TimeoutError(),
+                    iter([final]),
+                ],
+            ) as stream,
+            patch("orchard.time.sleep") as sleep,
+            redirect_stderr(errors),
+        ):
+            self.assertEqual(watch(client, "id", True), final)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.5, 1.5, 3, 10])
+        self.assertEqual([c.args for c in stream.call_args_list], [("id",)] * 5)
+        self.assertEqual(json.loads(errors.getvalue())["event"], "job.waiting")
+
     def test_wait_reconnect_limit_and_authorization(self):
         client = Client("http://localhost", "test")
         with (

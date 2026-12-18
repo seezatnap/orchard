@@ -17,7 +17,9 @@ Review the whole project and command before opting out. The operator can retain 
 
 Run `python3 orchard-agent.pyz resources --json` to see workers and their IDs. A replacement key gives the worker a new ID. Omit `--target` for automatic scheduling, or use the current ID to select a worker. For OS-specific commands, check the worker’s `platform` and `arch` and pass `--target WORKER_ID`. Older workers may omit these fields. An untargeted native CPU job can land on Linux or macOS.
 
-With 0.6.11, check [worker availability](HTTP.md#fleet-availability) and `availability_reason`. A draining worker finishes current work and stops accepting new jobs. A disconnected worker confirmed that drain. An offline worker missed heartbeats and may need attention. Check the worker before restarting any jobs.
+Check [worker availability](HTTP.md#fleet-availability) and `availability_reason`. A worker with `dispatch_paused: true` finishes current work and remains connected. Pinned jobs wait for an administrator to resume it. A draining worker disconnects after finishing. The separate counts `running_jobs`, `stopping_jobs` and `awaiting_jobs` include all outstanding attempts.
+
+When the 0.6.24 CLI sees `hold_lease: true` during a wait, it continues reconnecting to that job through a coordinator outage. A `job.waiting` message on stderr reports the interruption. Leave the worker running. If the client exits, reattach with `orchard-agent wait JOB_ID`. Avoid duplicate submissions.
 
 The 0.6.23 agent requests a compact [fleet snapshot](HTTP.md#fleet-availability) and retries HTTP 500, 502, 503 and 504 or interrupted reads up to twice. If the gateway still fails without a structured Orchard error, look for `error.code=fleet_unavailable` and `error.status`. Check the coordinator and proxy before retrying. A failed fleet read alone cannot establish that a worker is offline. Compare `coordinator_version` and each `worker_version` to check installed versions. The `release` field reports what is available. Both the coordinator and worker need 0.6.22 or newer for [independent lease renewal](HTTP.md#project-transfers-and-heartbeats). A fleet read never renews a job lease.
 

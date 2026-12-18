@@ -198,6 +198,23 @@ function meter(n, max) {
 function workerState(k) {
   return k.availability || (!k.seen ? "pending" : !k.online ? "offline" : k.paused ? "paused" : "online");
 }
+function workerDispatch(k, admin) {
+  if (!Number.isInteger(k.running_jobs)) return "";
+  const n = k.running_jobs;
+  const paused = k.dispatch_paused;
+  const busy = n || k.stopping_jobs || k.awaiting_jobs;
+  const status = n + (n === 1 ? " job running" : " jobs running") +
+    (k.stopping_jobs ? " · " + k.stopping_jobs + " stopping" : "") +
+    (k.awaiting_jobs ? " · " + k.awaiting_jobs + " awaiting reconnect" : "");
+  const action = admin && typeof paused === "boolean"
+    ? '<button class="reserve" data-dispatch="' + esc(k.id) + '" data-action="' +
+      (paused ? 'resume">Resume' : 'pause">Spin down') + '</button>'
+    : "";
+  const note = paused ? (busy ? "New assignments paused until resumed." :
+    "Dispatch paused · No active jobs or job uploads.") : "";
+  return '<div class="row workerDispatch"><strong>' + esc(status) + "</strong>" +
+    action + "</div>" + (note ? "<small>" + note + "</small>" : "");
+}
 function reserveCard(k, admin) {
   const r = k.gpu_reserve;
   if (!r || (!k.gpu && !r.cpu && !r.ram)) return "";
@@ -272,9 +289,15 @@ function renderVersion() {
 }
 $("nodes").onclick = async (e) => {
   if (!data.admin) return;
-  const {reserve, update, action} = e.target.dataset;
-  const k = nodes().find((node) => node.id === (reserve || update));
+  const {reserve, update, dispatch, action} = e.target.dataset;
+  const k = nodes().find((node) => node.id === (reserve || update || dispatch));
   if (!k) return;
+  if (dispatch) {
+    const paused = action === "pause";
+    if (paused && !confirm("Spin down " + k.name + "? It will stay connected and finish its jobs and uploads. Jobs pinned to it will wait until you resume it.")) return;
+    await api("/workers/" + k.id + "/dispatch", {paused});
+    return refresh();
+  }
   if (reserve) return editReserve(k);
   const version = data.release?.version;
   if (action === "queue" && !confirm("Queue worker engine v" + version + " on " + k.name +
@@ -282,6 +305,18 @@ $("nodes").onclick = async (e) => {
   await api("/workers/" + k.id + "/update", action === "queue" ? {version} : undefined, action === "queue" ? "POST" : "DELETE");
   await refresh();
 };
+const drainHelp = $("drainHelp"), drainTip = $("drainTip");
+drainHelp.onfocus = drainHelp.onclick = drainHelp.onpointerenter = () => { drainTip.hidden = false; };
+drainHelp.onblur = () => { drainTip.hidden = true; };
+$("dispatchControls").onpointerleave = () => {
+  if (document.activeElement !== drainHelp) drainTip.hidden = true;
+};
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") drainTip.hidden = true;
+});
+document.addEventListener("pointerdown", e => {
+  if (e.target !== drainHelp) drainTip.hidden = true;
+});
 $("maintenance").onclick = async () => {
   if (!data?.admin) return;
   if (!data.draining && !confirm("Pause new assignments across the fleet? Jobs and uploads in progress will continue. New submissions will queue until you resume or restart the coordinator.")) return;
@@ -291,7 +326,7 @@ $("maintenance").onclick = async () => {
 function render() {
   const canDrain = data.admin && typeof data.draining === "boolean";
   $("reservations").hidden = canDrain;
-  $("maintenance").hidden = !canDrain;
+  $("dispatchControls").hidden = !canDrain;
   $("maintenance").textContent = data.draining ? "Resume dispatch" : "Drain fleet";
   $("drainNotice").hidden = !data.draining;
   if (data.draining) {
@@ -380,7 +415,7 @@ function render() {
           (k.seen ? (k.restricted ? " · Restricted offline" : " · Native") : "") +
           "</small>" +
           (k.untrusted ? '<small class="overrun">Untrusted · explicit non-sensitive jobs only</small>' : "") +
-          (k.seen && k.availability_reason ? "<small>" + esc(k.availability_reason) + "</small>" : "") +
+          (k.seen && k.availability_reason && !(k.dispatch_paused && state === "paused") ? "<small>" + esc(k.availability_reason) + "</small>" : "") +
           (k.environments?.length ? "<small>Python · " + esc(k.environments.join(", ")) + "</small>" : "") +
           (k.datasets?.length ? "<small>Data · " + esc(k.datasets.join(", ")) + "</small>" : "") +
           (k.seen
@@ -397,7 +432,7 @@ function render() {
             : "CPU only") +
           '</span><span class="push">' +
           (k.seen ? "Seen " + duration(data.now - k.seen) + " ago" : "") +
-          "</span></div>" + workerRelease(k, data) + reserveCard(k, data.admin) + "</div>"
+          "</span></div>" + workerDispatch(k, data.admin) + workerRelease(k, data) + reserveCard(k, data.admin) + "</div>"
         );
       })
       .join("") ||

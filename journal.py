@@ -9,10 +9,11 @@ import urllib.error
 
 
 class Journal:
-    def __init__(self, path, client, job):
+    def __init__(self, path, client, job, reconnect=None):
         self.path = path
         self.client = client
         self.job = job
+        self.reconnect = reconnect
         self.offset = 0
         self.size = 0
         self.truncated = False
@@ -53,7 +54,7 @@ class Journal:
     def close(self):
         self.output.close()
         self.complete.set()
-        self.thread.join(timeout=15)
+        self.thread.join(timeout=None if self.reconnect else 15)
         return self.offset == self.size and not self.truncated
 
     def send(self):
@@ -96,5 +97,7 @@ class Journal:
                             return
                     failures += 1
                     if self.complete.is_set() and failures >= 3:
+                        return
+                    if self.reconnect and not self.reconnect():
                         return
                     time.sleep(min(3, failures))

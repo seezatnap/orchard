@@ -103,6 +103,8 @@ class JobSummary(BaseModel):
     backoff: int
     ready: float
     waiting: str | None = None
+    hold_lease: bool = False
+    awaiting_worker: bool = False
     queue_position: int | None = Field(
         None,
         description="One-based position in the global dispatch scan. Workers skip incompatible jobs. Absent during retry backoff.",
@@ -331,6 +333,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
     PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, digest TEXT UNIQUE, role TEXT, name TEXT, seen REAL, info TEXT);
     CREATE TABLE IF NOT EXISTS worker_updates(worker TEXT PRIMARY KEY, version TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, problem TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS worker_pauses(worker TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS gpu_reserves(worker TEXT PRIMARY KEY, cpu INTEGER NOT NULL, ram INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS untrusted_access(key_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, created REAL, spec TEXT, bundle TEXT, state TEXT, node TEXT, lease TEXT, expires REAL, log TEXT DEFAULT '', result TEXT, code INTEGER, started REAL, ended REAL);
@@ -353,6 +356,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "failure": "TEXT",
         "memory_warning": "TEXT",
         "replayable": "INTEGER DEFAULT 0",
+        "hold_lease": "INTEGER NOT NULL DEFAULT 0",
     }.items():
         if name not in fields:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -502,10 +506,18 @@ class JobSignals:
 
 
 signals = JobSignals()
+MISSING_ATTEMPT = json.dumps(
+    {
+        "phase": "infrastructure",
+        "code": "worker_attempt_missing",
+        "message": "The worker reconnected without this attempt.",
+        "hint": "Check for a worker restart, a second worker using the same key, and saved files before rerunning.",
+    }
+)
 
 
 @contextmanager
-def transaction(notify=()):
+def transaction(notify=(), *, inventory=None):
     c = sqlite3.connect(db, timeout=15)
     c.row_factory = sqlite3.Row
     try:
@@ -516,19 +528,30 @@ def transaction(notify=()):
                      WHERE inputs_until<=?""",
             (now,),
         )
+        # Only an authenticated full poll can confirm that an offline worker
+        # no longer has an attempt. /renew may contain a partial inventory.
+        node, active = inventory or (None, ())
         expired = c.execute(
             """UPDATE jobs SET state=CASE WHEN state='stopping' THEN 'cancelled' ELSE 'lost' END,
-                     ended=?,lease=NULL,reason='Worker lease expired',
-                     failure=CASE WHEN state='running' THEN ? END,
+                     ended=?,lease=NULL,reason=CASE WHEN state='stopping' THEN 'Cancelled while disconnected'
+                         WHEN hold_lease THEN 'Worker reconnected without this attempt'
+                         ELSE 'Worker lease expired' END,
+                     failure=CASE WHEN state='stopping' THEN NULL WHEN hold_lease THEN ? ELSE ? END,
                      inputs_until=CASE WHEN state='running' AND NOT replayable THEN ? END,
                      replayable=CASE WHEN state='running' THEN 1 ELSE replayable END,
                      bundle=CASE WHEN state='running' OR replayable THEN bundle ELSE '' END
-                     WHERE state IN ('running','stopping') AND expires<? RETURNING id""",
+                     WHERE state IN ('running','stopping') AND expires<?
+                     AND (state='stopping' OR NOT hold_lease OR
+                          (node=? AND id NOT IN (SELECT value FROM json_each(?))))
+                     RETURNING id""",
             (
                 now,
+                MISSING_ATTEMPT,
                 json.dumps(diagnose("infrastructure", None, "lease expired")),
                 now + RETENTION,
                 now,
+                node,
+                json.dumps(list(active)) if active else "[]",
             ),
         ).fetchall()
         yield c, now
@@ -557,7 +580,8 @@ def status_snapshot(uid):
     with snapshot() as (c, now):
         due = c.execute(
             """SELECT 1 FROM jobs WHERE id=? AND
-               ((state IN ('running','stopping') AND expires<?) OR inputs_until<=?)""",
+               (((state='stopping' OR (state='running' AND NOT hold_lease)) AND expires<?)
+               OR inputs_until<=?)""",
             (uid, now, now),
         ).fetchone()
         if not due:
@@ -649,8 +673,12 @@ def revoke(uid: str, who=admin):
                 404, "Key not found or already revoked. Check the ID in Access keys."
             )
         c.execute("DELETE FROM worker_updates WHERE worker=?", (uid,))
+        c.execute("DELETE FROM worker_pauses WHERE worker=?", (uid,))
         c.execute("DELETE FROM gpu_reserves WHERE worker=?", (uid,))
         c.execute("DELETE FROM untrusted_access WHERE key_id=?", (uid,))
+        c.execute(
+            "UPDATE jobs SET hold_lease=0 WHERE node=? AND state='running'", (uid,)
+        )
         c.execute(
             """UPDATE jobs SET state='cancelled',ended=?,reason='Target worker revoked',
                      bundle=CASE WHEN replayable THEN bundle ELSE '' END
@@ -677,6 +705,27 @@ def prepare_restart(request: Maintenance, who=admin):
         else:
             maintenance.clear()
     return {"draining": maintenance.is_set()}
+
+
+class WorkerDispatch(Strict):
+    paused: bool = Field(strict=True)
+
+
+@app.post("/workers/{uid}/dispatch")
+def worker_dispatch(uid: str, request: WorkerDispatch, who=admin) -> WorkerDispatch:
+    """Admin only. Pause or resume new assignments on one worker, including targeted jobs.
+    Active attempts and heartbeats continue. This setting survives restarts."""
+    with transaction(notify=None) as (c, _):
+        if not c.execute(
+            "SELECT 1 FROM keys WHERE id=? AND role IN ('worker','untrusted_worker')",
+            (uid,),
+        ).fetchone():
+            raise HTTPException(404, "Unknown worker. Check the worker ID in Fleet.")
+        if request.paused:
+            c.execute("INSERT OR IGNORE INTO worker_pauses(worker) VALUES(?)", (uid,))
+        else:
+            c.execute("DELETE FROM worker_pauses WHERE worker=?", (uid,))
+    return request
 
 
 class WorkerUpdate(Strict):
@@ -1223,11 +1272,20 @@ def retry(uid: str, opts: Retry, who=user):
         return enqueue(c, now, spec, r["bundle"], who, uid)
 
 
-columns = "attempt,ready,grace,id,created,spec,state,node,code,started,ended,parent,reason,replayable,inputs_until,failure,memory_warning"
+columns = "attempt,ready,grace,id,created,spec,state,node,code,started,ended,parent,reason,replayable,inputs_until,failure,memory_warning,hold_lease,expires"
+
+
+def describe_lease(item, now):
+    expires = item.pop("expires")
+    item["hold_lease"] = bool(item["hold_lease"] and item["state"] == "running")
+    item["awaiting_worker"] = item["hold_lease"] and expires < now
+    if item["awaiting_worker"]:
+        item["waiting"] = "Waiting for worker to reconnect · Do not resubmit"
 
 
 def unpack(row, c, now):
     item = dict(row)
+    describe_lease(item, now)
     item.update(tags=[], priority=0, retries=0, backoff=5)
     item.update(json.loads(item.pop("spec")))
     item.setdefault("sensitive", True)
@@ -1275,6 +1333,8 @@ def availability(node, now):
         )
     if node.get("drain") == "draining":
         return "draining", "Finishing active jobs and uploads before disconnecting."
+    if node.get("dispatch_paused"):
+        return "paused", "New jobs paused by an admin. Resume in Fleet."
     if node.get("paused"):
         return "paused", "New jobs paused. Resume in Orchard Worker."
     return "online", ""
@@ -1287,11 +1347,15 @@ def workers(c, now):
         for row in c.execute("SELECT worker,version,state,problem FROM worker_updates")
     }
     for row in c.execute(
-        """SELECT id,name,role,seen,info,r.cpu AS reserved_cpu,r.ram AS reserved_ram
+        """SELECT id,name,role,seen,info,r.cpu AS reserved_cpu,r.ram AS reserved_ram,
+           EXISTS(SELECT 1 FROM worker_pauses WHERE worker=keys.id) AS dispatch_paused
            FROM keys LEFT JOIN gpu_reserves r ON r.worker=keys.id WHERE role IN ('worker','untrusted_worker')"""
     ):
         k = dict(row)
         k.update(json.loads(k.pop("info") or "{}"))
+        k["dispatch_paused"] = bool(row["dispatch_paused"])
+        k["paused"] = k["dispatch_paused"] or k.get("paused", False)
+        k["running_jobs"] = k["stopping_jobs"] = k["awaiting_jobs"] = 0
         k.setdefault("worker_version", "")
         k["update"] = updates.get(k["id"])
         k["untrusted"] = row["role"] == "untrusted_worker"
@@ -1308,9 +1372,15 @@ def workers(c, now):
         )
         nodes[k["id"]] = k
     for r in c.execute(
-        "SELECT node,spec FROM jobs WHERE ended IS NULL AND node IS NOT NULL"
+        "SELECT node,spec,state,hold_lease,expires FROM jobs WHERE ended IS NULL AND node IS NOT NULL"
     ):
         if r["node"] in nodes:
+            if r["state"] == "stopping":
+                nodes[r["node"]]["stopping_jobs"] += 1
+            elif r["hold_lease"] and r["expires"] < now:
+                nodes[r["node"]]["awaiting_jobs"] += 1
+            else:
+                nodes[r["node"]]["running_jobs"] += 1
             used = nodes[r["node"]]["used"]
             spec = json.loads(r["spec"])
             charge_gpu(nodes[r["node"]]["gpu_hold"], spec)
@@ -1381,6 +1451,10 @@ def waiting(j, nodes, now):
         (
             lambda n: n["availability"] != "draining",
             "Eligible workers draining before disconnect",
+        ),
+        (
+            lambda n: not n["dispatch_paused"],
+            "New jobs paused by an admin. Resume the worker in Fleet or choose another worker.",
         ),
         (
             lambda n: not n.get("update") or n["update"]["state"] == "current",
@@ -1600,7 +1674,7 @@ def wait_snapshot(uid, who, *, full=False):
         ):
             raise HTTPException(401, "Access key revoked during wait")
         row = c.execute(
-            """SELECT state,ended,attempt,log,memory_warning,
+            """SELECT state,ended,attempt,log,memory_warning,hold_lease,expires,
                coalesce(json_extract(spec,'$.sensitive'),1) AS sensitive,
                coalesce(json_extract(spec,'$.untrusted'),0) AS untrusted FROM jobs WHERE id=?""",
             (uid,),
@@ -1610,6 +1684,7 @@ def wait_snapshot(uid, who, *, full=False):
         if full or row["ended"] is not None or row["state"] == "queued":
             return job_detail(c, now, uid)
         update = dict(row)
+        describe_lease(update, now)
         for flag in ("sensitive", "untrusted"):
             update[flag] = bool(update[flag])
         warning = update["memory_warning"]
@@ -1646,6 +1721,8 @@ async def wait_changes(uid, who, timeout, request=None):
                     "state",
                     "ended",
                     "waiting",
+                    "hold_lease",
+                    "awaiting_worker",
                     "queue_position",
                     "queue_size",
                     "log",
@@ -1895,7 +1972,8 @@ def renew(body: Renew, node=worker):
         for uid, lease in body.active.items():
             r = c.execute(
                 """UPDATE jobs SET expires=? WHERE id=? AND node=? AND lease=?
-                   AND state IN ('running','stopping') AND expires>=? RETURNING state,grace""",
+                   AND state IN ('running','stopping') AND (expires>=? OR hold_lease)
+                   RETURNING state,grace""",
                 (now + 90, uid, node, lease, now),
             ).fetchone()
             if r:
@@ -1908,6 +1986,10 @@ def renew(body: Renew, node=worker):
 
 
 class Poll(Resources):
+    hold_lease: bool = Field(
+        False,
+        description="Keep new attempts through outages until worker reconciliation. Requires hold_lease negotiation.",
+    )
     deferred_bundles: bool = Field(
         False, description="Fetch inline projects separately after acquiring a lease."
     )
@@ -1972,9 +2054,10 @@ def poll(p: Poll, node=worker):
             422, "Finish active jobs before reporting a completed drain."
         )
     changed = set()
-    with transaction(notify=changed) as (c, now):
+    with transaction(notify=changed, inventory=(node, p.active)) as (c, now):
         key = c.execute(
-            "UPDATE keys SET seen=?,info=? WHERE id=? RETURNING role",
+            """UPDATE keys SET seen=?,info=? WHERE id=? RETURNING role,
+               EXISTS(SELECT 1 FROM worker_pauses WHERE worker=keys.id) AS dispatch_paused""",
             (now, p.model_dump_json(exclude={"active"}), node),
         ).fetchone()
         if not key:
@@ -2028,6 +2111,7 @@ def poll(p: Poll, node=worker):
         hold_update, action = releases.directive(c, node, p, bool(p.active or leased))
         if (
             not maintenance.is_set()
+            and not key["dispatch_paused"]
             and not hold_update
             and not p.paused
             and cpu > 0
@@ -2071,8 +2155,8 @@ def poll(p: Poll, node=worker):
                 uid, lease = r["id"], secrets.token_hex(24)
                 changed.add(uid)
                 c.execute(
-                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=? WHERE id=?",
-                    (node, lease, now + 90, now, uid),
+                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=?,hold_lease=? WHERE id=?",
+                    (node, lease, now + 90, now, p.hold_lease, uid),
                 )
                 if p.deferred_bundles:
                     # Keep archive bytes off the lease-renewal connection, even
@@ -2123,6 +2207,7 @@ def poll(p: Poll, node=worker):
                             k: s["artifact_info"][k] for k in ("size", "sha256")
                         }
                 return {
+                    "hold_lease": True,
                     "compact_heartbeats": True,
                     "deferred_bundles": True,
                     "drain_status": True,
@@ -2138,6 +2223,7 @@ def poll(p: Poll, node=worker):
                         s,
                         id=uid,
                         lease=lease,
+                        hold_lease=p.hold_lease,
                         bundle=bundle,
                         deferred_bundle=deferred,
                         storage=limits,
@@ -2147,6 +2233,7 @@ def poll(p: Poll, node=worker):
                     ),
                 }
         return {
+            "hold_lease": True,
             "compact_heartbeats": True,
             "deferred_bundles": True,
             "drain_status": True,

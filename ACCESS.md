@@ -95,7 +95,7 @@ Use the `Authorization: Bearer` header for API calls. Keep keys out of URLs, com
 
 ## Revoke or rotate a key
 
-Create a replacement key, switch the client to it and revoke the old key in **Access keys**. For workers, drain first when possible. Revoking a worker cancels queued jobs targeted to that worker. A disconnected worker may still be running until it notices the lost connection.
+Create a replacement key, switch the client to it and revoke the old key in **Access keys**. For workers, use **Spin down** in Fleet and wait for jobs and uploads to finish first. Revoking a worker cancels queued jobs targeted to it. A disconnected worker may continue computing until it reconnects or the command times out.
 
 To rotate the admin key, drain the workers, stop the server, update the key in the coordinator app and start the server again. Keep a backup of the new key. Changing the admin key leaves separately issued keys valid.
 
@@ -104,7 +104,7 @@ To rotate the admin key, drain the workers, stop the server, update the key in t
 - **401 Unauthorized** means the key is missing, invalid or revoked. Confirm the URL and issue a replacement if necessary.
 - **403 Forbidden** means the current role cannot perform the action. Use a submitter key to manage jobs and a worker key to connect a Mac.
 - **Queued** means the scheduler is waiting. Check the reason in **Jobs** and review the worker's online status, available CPU, memory, GPU support and target.
-- **Lost** means the worker's lease expired. Check for a surviving process or external side effects before retrying.
+- **Lost** means a legacy lease expired, a key was revoked during an attempt, or the returning worker no longer reported the attempt. Check for a surviving process or external side effects before retrying.
 
 ## Read-only worker resources
 

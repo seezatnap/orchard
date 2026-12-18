@@ -34,8 +34,8 @@ TRANSIENT_READ_ERRORS = (
 )
 
 
-def retry_read(exc, delays):
-    delay = next(delays, None)
+def retry_read(exc, delays, *, fallback=None):
+    delay = next(delays, fallback)
     if delay is None:
         return False
     if isinstance(exc, urllib.error.HTTPError):
@@ -448,15 +448,26 @@ class Client:
         )
 
     def _follow_wait(self, uid):
-        # Bound retries for the whole wait. Each new stream can immediately
-        # repeat the current snapshot even while the proxy keeps disconnecting.
+        # Only extend the retry budget once the coordinator confirms this
+        # attempt can survive an outage. Never replay a submission.
         delays = iter(JOB_READ_DELAYS)
+        held = None
         while True:
             try:
-                yield from self._wait_stream(uid)
+                for update in self._wait_stream(uid):
+                    if update is not None:
+                        held = update if update.get("hold_lease") else None
+                    yield update
                 return
             except TRANSIENT_READ_ERRORS as exc:
-                if retry_read(exc, delays):
+                if retry_read(exc, delays, fallback=10 if held else None):
+                    if held:
+                        # Also yield between connection attempts so a cancelled
+                        # AsyncClient wait cannot leave a retry thread behind.
+                        yield dict(
+                            held,
+                            waiting="Reconnecting to the coordinator. Keeping the same job ID.",
+                        )
                     continue
                 if isinstance(exc, urllib.error.HTTPError):
                     raise
