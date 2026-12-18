@@ -180,3 +180,7 @@ Send JSON with an `Authorization: Bearer KEY` header. Only administrators can ma
 Optional job fields include `gpu` (boolean), `name`, `timeout` (seconds, default 3600, maximum 604800), `target` (worker key ID), `bundle` (base64 ZIP or tar.gz) and `keep_project` (boolean, default false).
 
 Install the optional S3 emulator with `.venv/bin/python -m pip install -r requirements-test.lock`, then run `.venv/bin/python -m unittest -v` in this folder. Without the emulator the R2 integration tests are skipped. Tests use temporary databases and localhost coordinators. They cover legacy migration, CLI commands, role boundaries, routing, revocation, lease expiry, project retention, stalled uploads, timeouts, draining, output download and cancellation. The locked versions and hashes in `requirements.lock` are used by local setup, Docker and CI. Update them together from `requirements.txt`. The Metal example requires a physical Metal-capable Mac.
+
+### Coordinator deadlines and observation limits
+
+On the first 0.6.26 startup, existing stopping jobs get a bounded grace plus 30 seconds from migration. Existing untrusted running attempts use the original start time plus timeout and 30 minutes. This can close overdue leases immediately. Trusted running work keeps negotiated recovery. Check the remote process before repeating work that ended without confirmation. Pending uploads for closed attempts are marked for cleanup. See the HTTP guide for sample budgets and disk headroom. Existing observations count toward the limits until retention cleanup removes them.

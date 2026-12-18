@@ -3,14 +3,16 @@ import io
 import json
 import os
 import select
+import sqlite3
 import subprocess
 import sys
 import time
 import unittest
 import urllib.error
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
+import control
 from memory_watch import GIB, observe
 from orchard import AsyncClient, Client
 from orchard_agent import watch
@@ -20,6 +22,7 @@ from test_orchard import Coordinator
 class MemoryIntegration(Coordinator):
     def setUp(self):
         super().setUp()
+        self.origin = int(time.time()) + 1
         self.job = self.user.submit("true", cpu=4, ram=3, retries=1, backoff=1)
         self.payload = {
             "host": "mini",
@@ -31,6 +34,8 @@ class MemoryIntegration(Coordinator):
         self.lease = self.worker.call("/poll", self.payload)["job"]["lease"]
 
     def poll(self, t, rss, lease=None):
+        if self.origin:
+            self.set_clock(self.origin + t)
         sample = {"elapsed": t, "rss": rss, "cpu": 100, "processes": []}
         active = {
             self.job.id: {
@@ -52,6 +57,15 @@ class MemoryIntegration(Coordinator):
                 "log": "console",
             },
         )
+
+    def test_server_clock_limits(self):
+        self.origin = None
+        self.set_clock(int(time.time()) + 2)
+        for i in range(20):
+            self.poll(1 + i * 100000, 4 * GIB)
+        self.assertLessEqual(len(self.job.metrics()["samples"]), 2)
+        self.assertEqual(len(list(self.job.logs(warnings_only=True))), 1)
+        self.assertTrue(self.job.metrics()["truncated"])
 
     def test_small_repeated_overruns_keep_typed_events_and_quiet_text(self):
         rss = 3 * GIB + 50000000
@@ -116,11 +130,12 @@ class MemoryIntegration(Coordinator):
         self.assertIsNotNone(self.poll(142, 4 * GIB))
         self.finish(1)
         self.assertIsNone(self.job.status()["memory_warning"])
-        time.sleep(1.05)
+        self.origin += 150
+        self.set_clock(self.origin)
         self.lease = self.worker.call("/poll", self.payload)["job"]["lease"]
         self.assertEqual(self.poll(1, 4 * GIB)["attempt"], 2)
         self.job.cancel()
-        self.assertIsNone(self.poll(65, 4 * GIB))
+        self.assertIsNone(self.poll(5, 4 * GIB))
         self.finish(0)
         self.assertEqual(self.job.status()["state"], "cancelled")
         self.assertIsNone(self.job.status()["memory_warning"])
@@ -154,6 +169,46 @@ class MemoryIntegration(Coordinator):
             finally:
                 if cli.poll() is None:
                     cli.kill()
+
+
+class TelemetryLimits(unittest.TestCase):
+    def test_storage_limits_and_live_warning(self):
+        with closing(sqlite3.connect(":memory:")) as c:
+            c.execute(
+                "CREATE TABLE jobs(id,created,attempt,node,memory_warning,ended,code,state,reason,spec,failure,started)"
+            )
+            control.setup(c)
+            control.telemetry_setup(c)
+            c.executemany(
+                "INSERT INTO jobs(id,attempt,node) VALUES(?,1,?)",
+                [("a", "w"), ("b", "w"), ("c", "other")],
+            )
+            m = control.Sample(elapsed=1, cpu=0, rss=2 * GIB, processes=[])
+            control.sample(c, "a", 1, m, 1, 1)
+            used = c.execute("SELECT used FROM telemetry").fetchone()[0]
+            self.assertGreater(
+                used,
+                len(m.model_dump_json())
+                + len(c.execute("SELECT warning FROM logs").fetchone()[0]),
+            )
+            with (
+                patch.object(control, "ATTEMPT_BYTES", used),
+                patch.object(control, "WORKER_BYTES", used),
+            ):
+                for n in range(2, 15):
+                    m.elapsed = float(n * 60)
+                    control.sample(c, "a", 1, m, n * 60, 1)
+                    control.sample(c, "b", 1, m, n * 60, 1)
+            with patch.object(control, "disk_available", return_value=False):
+                control.sample(c, "c", 1, m, 999, 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM logs").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM samples").fetchone()[0], 1)
+            self.assertEqual(
+                c.execute("SELECT sum(truncated) FROM telemetry").fetchone()[0], 3
+            )
+            self.assertEqual(
+                c.execute("SELECT count(memory_warning) FROM jobs").fetchone()[0], 3
+            )
 
 
 class Monitoring(unittest.TestCase):

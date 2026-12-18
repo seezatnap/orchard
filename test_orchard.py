@@ -40,6 +40,7 @@ class Coordinator(unittest.TestCase):
             port = s.getsockname()[1]
         self.url = "http://127.0.0.1:" + str(port)
         self.admin = Client(self.url, secrets.token_hex(32))
+        self.clock_file = self.dir / "clock"
         self.start_server()
         self.worker = self.issue("worker")
         self.user = self.issue("submit")
@@ -49,13 +50,14 @@ class Coordinator(unittest.TestCase):
         self.server = server = subprocess.Popen(
             [
                 sys.executable,
-                "-m",
-                "uvicorn",
-                "server:app",
-                "--port",
+                "-c",
+                (
+                    "import server,uvicorn,time,sys; from pathlib import Path; "
+                    "clock=Path(sys.argv[1]); server.clock=lambda: float(clock.read_text()) if clock.exists() else time.time(); "
+                    "uvicorn.run(server.app,port=int(sys.argv[2]),log_level='warning')"
+                ),
+                str(self.clock_file),
                 str(port),
-                "--log-level",
-                "warning",
             ],
             env=test_env(
                 **(self.storage_env or {}),
@@ -73,6 +75,11 @@ class Coordinator(unittest.TestCase):
                 time.sleep(0.05)
         else:
             self.fail("Coordinator failed to start")
+
+    def set_clock(self, seconds):
+        tmp = self.dir / "next-clock"
+        tmp.write_text(str(seconds))
+        tmp.replace(self.clock_file)
 
     def restart(self):
         self.server.terminate()

@@ -172,3 +172,11 @@ Select an operation to inspect parameters, request bodies and responses. Job upd
 ### Key rotation
 
 Admin-only `DELETE /keys/{id}` cancels queued submissions by that key and prevents automatic retries. Active attempts may finish. Add `?cancel_active=true` to request immediate cancellation as well. Both return `{"ok":true}`. Manual reruns require a current authorized caller and eligible inputs. Removing untrusted dispatch permission alone leaves the queue intact.
+
+### Lease deadlines and telemetry (0.6.26)
+
+Both heartbeat routes accept at most 1,024 active entries. Cancellation requests termination on every heartbeat. Grace zero requests an immediate kill. The coordinator closes an unconfirmed stopping lease after at most the requested grace plus 30 seconds for delivery and reporting. Repeated requests can only shorten this window. Late writes return 409, revoked credentials return 401. The cancelled state releases capacity and does not prove that a remote process stopped.
+
+Untrusted attempts, even with recovery enabled, end as lost after their timeout plus 30 minutes for final transfers. Trusted running attempts retain negotiated outage recovery. Only a full inventory can reconcile missing attempts. The coordinator clock controls deadlines and sample admission. Worker elapsed time remains the metrics cursor.
+
+Metrics accept one sample per second with a burst of two. Retained samples and generated warning records share a 32 MiB budget per attempt and 512 MiB per worker, charged as UTF-8 payload plus 256 bytes per row. Below 256 MiB free on the database volume, optional history is skipped. GET /jobs/{id}/metrics includes truncated=true when points or alerts were omitted. Live RAM warning state and ordinary console offsets continue independently.

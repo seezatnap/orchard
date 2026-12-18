@@ -16,12 +16,12 @@ class Controls(Coordinator):
     def test_revocation_blocks_future_starts(self):
         target = self.admin.fleet()["keys"][0]["id"]
         remote = self.admin.call(
-            "/keys", dict(role="worker", name="outside", untrusted=True)
+            "/keys", {"role": "worker", "name": "outside", "untrusted": True}
         )
-        p = dict(host="ci", cpu=4, ram=8, observations=True, active={})
+        p = {"host": "ci", "cpu": 4, "ram": 8, "observations": True, "active": {}}
         for role in ("agent", "submit"):
             key = self.admin.call(
-                "/keys", dict(role=role, name="same", allow_untrusted=True)
+                "/keys", {"role": role, "name": "same", "allow_untrusted": True}
             )
             owner = Client(self.url, key["key"])
             path = "/keys/" + key["id"]
@@ -29,7 +29,7 @@ class Controls(Coordinator):
             lease = self.worker.call("/poll", p)["job"]["lease"]
             delayed = owner.run("true", retries=1, backoff=300)
             other = self.worker.call("/poll", p)["job"]
-            fail = dict(code=1, log="", command_failed=True)
+            fail = {"code": 1, "log": "", "command_failed": True}
             self.worker.call("/finish/" + delayed, dict(fail, lease=other["lease"]))
             waiting = [
                 delayed,
@@ -37,7 +37,7 @@ class Controls(Coordinator):
                 owner.run("true", target=target),
                 owner.run("true", target=remote["id"], sensitive=False),
             ]
-            same = self.admin.call("/keys", dict(role=role, name="same"))
+            same = self.admin.call("/keys", {"role": role, "name": "same"})
             good = Client(self.url, same["key"]).run("true")
             updates = self.admin.wait_updates(waiting[1])
             self.assertEqual(next(updates)["state"], "queued")
@@ -59,6 +59,23 @@ class Controls(Coordinator):
             )
             self.assertEqual(self.admin.status(good)["state"], "stopping")
             self.assertEqual(self.admin.status(good)["grace"], 0)
+
+    def test_untrusted_outer_deadline(self):
+        t = int(time.time()) + 1
+        self.set_clock(t)
+        k = self.admin.call(
+            "/keys", {"role": "worker", "name": "remote", "untrusted": True}
+        )
+        client = Client(self.url, k["key"])
+        uid = self.admin.run("true", timeout=60, target=k["id"], sensitive=False)
+        p = {"cpu": 2, "ram": 4, "active": {}, "host": "remote", "hold_lease": True}
+        lease = client.call("/poll", p)["job"]["lease"]
+        self.set_clock(t + 60 + 1799)
+        p["active"][uid] = {"lease": lease}
+        self.assertIn(uid, client.call("/poll", p)["keep"])
+        self.set_clock(t + 60 + 1800)
+        self.assertFalse(client.call("/renew", {"active": {uid: lease}})["keep"])
+        self.assertEqual(self.admin.status(uid)["state"], "lost")
 
     def test_untrusted_worker_routing(self):
         issue = self.admin.call(

@@ -356,11 +356,18 @@ def cancel_pending(c, now, condition, args=(), reason="Submitting key revoked"):
     ).fetchall()
 
 
+STOP_REPORT_SECONDS = 30
+TRANSFER_SECONDS = 1800
+clock = time.time
+
+
 def stop_attempts(c, now, grace, condition, args):
+    deadline = now + grace + STOP_REPORT_SECONDS
     c.execute(
-        f"""UPDATE jobs SET grace=CASE WHEN state='running' THEN ? ELSE min(grace,?) END,
+        f"""UPDATE jobs SET deadline=min(coalesce(deadline,?),?),
+               grace=CASE WHEN state='running' THEN ? ELSE min(grace,?) END,
                state='stopping' WHERE state IN ('running','stopping') AND ({condition})""",
-        (grace, grace, *args),
+        (deadline, deadline, grace, grace, *args),
     )
 
 
@@ -386,6 +393,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "attempt": "INTEGER DEFAULT 1",
         "ready": "REAL DEFAULT 0",
         "grace": "INTEGER DEFAULT 0",
+        "deadline": "REAL",
         "log_offset": "INTEGER DEFAULT 0",
         "log_bytes": "INTEGER DEFAULT 0",
         "parent": "TEXT",
@@ -413,7 +421,21 @@ with closing(sqlite3.connect(db)) as conn, conn:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS active_artifact_inputs ON jobs(json_extract(spec,'$.input_artifact')) WHERE ended IS NULL"
     )
+    now = clock()
+    conn.execute(
+        """UPDATE jobs SET deadline=coalesce(started,?)+coalesce(json_extract(spec,'$.timeout'),3600)+?
+        WHERE deadline IS NULL AND state IN ('running','stopping') AND json_extract(spec,'$.untrusted')=1""",
+        (now, TRANSFER_SECONDS),
+    )
+    conn.execute(
+        """UPDATE jobs SET deadline=min(coalesce(deadline,?+grace),?+grace)
+        WHERE state='stopping'""",
+        (now + STOP_REPORT_SECONDS, now + STOP_REPORT_SECONDS),
+    )
     control.setup(conn)
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    control.telemetry_setup(conn)
     cancel_pending(conn, time.time(), REVOKED_OWNER)
 
 
@@ -563,7 +585,7 @@ def transaction(notify=(), *, inventory=None):
         c.execute("BEGIN IMMEDIATE")
         if coordinator_update and coordinator_update.installing:
             raise Restarting()
-        now = time.time()
+        now = clock()
         c.execute(
             """UPDATE jobs SET bundle='',replayable=0,inputs_until=NULL
                      WHERE inputs_until<=?""",
@@ -574,28 +596,55 @@ def transaction(notify=(), *, inventory=None):
         node, active = inventory or (None, ())
         expired = c.execute(
             """UPDATE jobs SET state=CASE WHEN state='stopping' THEN 'cancelled' ELSE 'lost' END,
-                     ended=?,lease=NULL,reason=CASE WHEN state='stopping' THEN 'Cancelled while disconnected'
+                     ended=?,lease=NULL,reason=CASE WHEN state='stopping' THEN 'Coordinator closed the lease without stop confirmation. Check the remote process before rerunning.'
+                         WHEN deadline<=? THEN 'Untrusted attempt deadline reached. Remote termination unconfirmed.'
                          WHEN hold_lease THEN 'Worker reconnected without this attempt'
                          ELSE 'Worker lease expired' END,
-                     failure=CASE WHEN state='stopping' THEN NULL WHEN hold_lease THEN ? ELSE ? END,
+                     failure=CASE WHEN state='stopping' THEN NULL WHEN deadline<=? THEN ? WHEN hold_lease THEN ? ELSE ? END,
                      inputs_until=CASE WHEN state='running' AND NOT replayable THEN ? END,
                      replayable=CASE WHEN state='running' THEN 1 ELSE replayable END,
                      bundle=CASE WHEN state='running' OR replayable THEN bundle ELSE '' END
-                     WHERE state IN ('running','stopping') AND expires<?
+                     WHERE state IN ('running','stopping') AND (deadline<=? OR (expires<?
                      AND (state='stopping' OR NOT hold_lease OR
-                          (node=? AND id NOT IN (SELECT value FROM json_each(?))))
+                          (node=? AND id NOT IN (SELECT value FROM json_each(?))))))
                      RETURNING id""",
             (
                 now,
+                now,
+                now,
+                json.dumps(
+                    {
+                        "phase": "infrastructure",
+                        "code": "attempt_deadline",
+                        "message": "Untrusted attempt exceeded its execution and transfer allowance.",
+                        "hint": "Check the remote process and its side effects before rerunning.",
+                    }
+                ),
                 MISSING_ATTEMPT,
                 json.dumps(diagnose("infrastructure", None, "lease expired")),
                 now + RETENTION,
+                now,
                 now,
                 node,
                 json.dumps(list(active)) if active else "[]",
             ),
         ).fetchall()
-        yield c, now
+        if expired:
+            c.executemany(
+                """UPDATE objects SET state='deleting' WHERE job=? AND state='pending' AND kind!='source'""",
+                expired,
+            )
+            # A late upload/log/finish may now fail. Commit only housekeeping,
+            # never partial changes made by the rejected request.
+            c.execute("SAVEPOINT request")
+        try:
+            yield c, now
+        except HTTPException:
+            if expired:
+                c.execute("ROLLBACK TO request")
+                c.commit()
+                signals.publish({r[0] for r in expired})
+            raise
         c.commit()
         if notify is None or notify or expired:
             signals.publish(
@@ -611,7 +660,7 @@ def snapshot():
     with closing(sqlite3.connect(db, timeout=15)) as c:
         c.row_factory = sqlite3.Row
         c.execute("BEGIN")
-        yield c, time.time()
+        yield c, clock()
 
 
 @contextmanager
@@ -622,8 +671,8 @@ def status_snapshot(uid):
         due = c.execute(
             """SELECT 1 FROM jobs WHERE id=? AND
                (((state='stopping' OR (state='running' AND NOT hold_lease)) AND expires<?)
-               OR inputs_until<=?)""",
-            (uid, now, now),
+               OR (ended IS NULL AND deadline<=?) OR inputs_until<=?)""",
+            (uid, now, now, now),
         ).fetchone()
         if not due:
             yield c, now
@@ -2042,7 +2091,7 @@ def renew(body: Renew, node=worker):
             raise HTTPException(401)
         for uid, lease in body.active.items():
             r = c.execute(
-                """UPDATE jobs SET expires=? WHERE id=? AND node=? AND lease=?
+                """UPDATE jobs SET expires=min(?1,coalesce(deadline,?1)) WHERE id=? AND node=? AND lease=?
                    AND state IN ('running','stopping') AND (expires>=? OR hold_lease)
                    RETURNING state,grace""",
                 (now + 90, uid, node, lease, now),
@@ -2077,7 +2126,7 @@ class Poll(Resources):
     )
     restricted: bool = False
     host: str = Field(max_length=128)
-    active: dict[str, Progress]
+    active: dict[str, Progress] = Field(max_length=1024)
     paused: bool = False
     drain: Literal["", "draining", "disconnected"] = Field(
         default="",
@@ -2101,8 +2150,8 @@ def leased_bundle(uid: str, body: storage.RequestBody, node=worker):
     with snapshot() as (c, now):
         row = c.execute(
             """SELECT bundle FROM jobs WHERE id=? AND node=? AND lease=?
-               AND state='running' AND expires>?""",
-            (uid, node, body.lease, now),
+               AND state='running' AND expires>? AND (deadline IS NULL OR deadline>?)""",
+            (uid, node, body.lease, now, now),
         ).fetchone()
     if not row:
         raise HTTPException(409, "Inactive job lease")
@@ -2168,11 +2217,12 @@ def poll(p: Poll, node=worker):
                 changed.add(r["id"])
                 if a.log is None:
                     c.execute(
-                        "UPDATE jobs SET expires=? WHERE id=?", (now + 90, r["id"])
+                        "UPDATE jobs SET expires=min(?1,coalesce(deadline,?1)) WHERE id=?",
+                        (now + 90, r["id"]),
                     )
                 else:
                     c.execute(
-                        "UPDATE jobs SET expires=?,log=? WHERE id=?",
+                        "UPDATE jobs SET expires=min(?1,coalesce(deadline,?1)),log=? WHERE id=?",
                         (
                             now + 90,
                             control.safe_log(a.log) if untrusted else a.log,
@@ -2227,8 +2277,16 @@ def poll(p: Poll, node=worker):
                 uid, lease = r["id"], secrets.token_hex(24)
                 changed.add(uid)
                 c.execute(
-                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=?,hold_lease=? WHERE id=?",
-                    (node, lease, now + 90, now, p.hold_lease, uid),
+                    "UPDATE jobs SET state='running',node=?,lease=?,expires=?,started=?,hold_lease=?,deadline=? WHERE id=?",
+                    (
+                        node,
+                        lease,
+                        now + 90,
+                        now,
+                        p.hold_lease,
+                        now + s["timeout"] + TRANSFER_SECONDS if untrusted else None,
+                        uid,
+                    ),
                 )
                 if p.deferred_bundles:
                     # Keep archive bytes off the lease-renewal connection, even
@@ -2395,7 +2453,7 @@ def finish(uid: str, f: Finish, node=worker):
             )
             c.execute(
                 """UPDATE jobs SET state='queued',memory_warning=NULL,attempt=attempt+1,ready=?,started=NULL,node=NULL,
-                        lease=NULL,expires=NULL,log='',log_bytes=0,log_offset=0 WHERE id=?""",
+                        lease=NULL,expires=NULL,deadline=NULL,grace=0,log='',log_bytes=0,log_offset=0 WHERE id=?""",
                 (now + delay, uid),
             )
             return {"ok": True, "retry_at": now + delay}

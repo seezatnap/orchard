@@ -395,10 +395,12 @@ def check_lease(c, uid, node, lease, log_upload=False):
 
 def owned(c, oid, who, lease):
     row = c.execute(
-        "SELECT * FROM objects WHERE id=? AND owner=? AND state!='deleting'", (oid, who)
+        "SELECT * FROM objects WHERE id=? AND owner=?", (oid, who)
     ).fetchone()
-    if not row:
+    if not row or (row["state"] == "deleting" and row["kind"] == "source"):
         raise HTTPException(404, "Upload not found")
+    if row["state"] == "deleting":
+        raise HTTPException(409, "Upload no longer active")
     if row["kind"] != "source":
         check_lease(c, row["job"], who, lease, row["kind"] == "log")
         if not c.execute(

@@ -33,14 +33,15 @@ class Resilience(Coordinator):
 
     def test_revoke_poll_race(self):
         from concurrent.futures import ThreadPoolExecutor
+
         from orchard import Client
 
         for _ in range(4):
-            key = self.admin.call("/keys", dict(role="agent", name="race"))
+            key = self.admin.call("/keys", {"role": "agent", "name": "race"})
             uid = Client(self.url, key["key"]).run("true")
             gate = threading.Barrier(2)
 
-            def poll():
+            def poll(gate=gate):
                 gate.wait()
                 return self.worker.call("/poll", self.poll)["job"]
 
@@ -52,7 +53,7 @@ class Resilience(Coordinator):
             if job:
                 self.assertEqual(job["id"], uid)
                 self.worker.call(
-                    "/finish/" + uid, dict(lease=job["lease"], code=0, log="")
+                    "/finish/" + uid, {"lease": job["lease"], "code": 0, "log": ""}
                 )
             self.assertEqual(
                 self.admin.status(uid)["state"], "succeeded" if job else "cancelled"
@@ -205,6 +206,79 @@ class Resilience(Coordinator):
             self.worker.call("/poll", dict(self.poll, paused=True))["job"]
         )
         self.assertEqual(self.worker.call("/poll", self.poll)["job"]["id"], pinned)
+
+    def test_stopping_migration_never_extends_deadline(self):
+        uid = self.user.run("true")
+        self.worker.call("/poll", self.poll)
+        self.user.cancel(uid, grace=5)
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("UPDATE jobs SET deadline=NULL WHERE id=?", (uid,))
+        self.restart()
+        with closing(sqlite3.connect(self.dir / "test.db")) as db:
+            deadline = db.execute(
+                "SELECT deadline FROM jobs WHERE id=?", (uid,)
+            ).fetchone()[0]
+        self.assertLessEqual(deadline, time.time() + 35)
+        self.restart()
+        with closing(sqlite3.connect(self.dir / "test.db")) as db:
+            self.assertEqual(
+                db.execute("SELECT deadline FROM jobs WHERE id=?", (uid,)).fetchone()[
+                    0
+                ],
+                deadline,
+            )
+
+    def test_stop_deadline(self):
+        t = int(time.time()) + 5
+        self.set_clock(t)
+        uid = self.user.run("true")
+        p = dict(self.poll, hold_lease=True)
+        lease = self.worker.call("/poll", p)["job"]["lease"]
+        active = {uid: {"lease": lease}}
+        self.user.cancel(uid, grace=50)
+        self.assertEqual(
+            self.worker.call("/poll", dict(p, active=active))["terminate"][uid], 50
+        )
+        self.set_clock(t + 5)
+        self.user.cancel(uid)
+        self.restart()
+        self.set_clock(t + 20)
+        self.user.cancel(uid, grace=60)
+        renewal = {"active": {uid: lease}}
+        self.assertEqual(self.worker.call("/renew", renewal)["terminate"][uid], 0)
+        self.set_clock(t + 35)
+        self.rejected(
+            409,
+            self.worker.call,
+            "/jobs/" + uid + "/logs",
+            {"lease": lease, "offset": 0, "records": [{"time": 1, "text": "late"}]},
+        )
+        with closing(sqlite3.connect(self.dir / "test.db")) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT state,lease FROM jobs WHERE id=?", (uid,)
+                ).fetchone(),
+                ("cancelled", None),
+            )
+        self.assertFalse(self.worker.call("/renew", renewal)["keep"])
+        self.rejected(
+            409,
+            self.worker.call,
+            "/finish/" + uid,
+            {"lease": lease, "code": 0, "log": ""},
+        )
+        next_id = self.user.run("true", cpu=2)
+        reply = self.worker.call("/poll", dict(p, active=active))
+        self.assertFalse(reply["keep"])
+        self.assertEqual(reply["job"]["id"], next_id)
+
+    def test_active_limit(self):
+        self.rejected(
+            422,
+            self.worker.call,
+            "/poll",
+            dict(self.poll, active={str(i): {"lease": "x"} for i in range(1025)}),
+        )
 
     def test_held_lease_reconciliation(self):
         other = self.issue("worker")

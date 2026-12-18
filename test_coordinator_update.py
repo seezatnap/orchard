@@ -121,6 +121,31 @@ class Managed(Coordinator):
             time.sleep(0.02)
         self.fail(fleet["coordinator_update"])
 
+    def test_expired_stop_releases_update(self):
+        uid = self.user.run("true")
+        self.worker.call(
+            "/poll",
+            {"cpu": 2, "ram": 4, "host": "test", "active": {}, "hold_lease": True},
+        )
+        self.user.cancel(uid)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE jobs SET deadline=0 WHERE id=?", (uid,))
+            db.execute(
+                "INSERT INTO objects(id,owner,job,kind,name,size,created,state) VALUES('old','worker',?,'log','test',1,0,'pending')",
+                (uid,),
+            )
+        self.admin.call("/coordinator/update", {"version": "8.0.0"})
+        self.assertEqual(self.process.wait(12), 0)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM jobs WHERE id=?", (uid,)).fetchone()[0],
+                "cancelled",
+            )
+            self.assertEqual(
+                db.execute("SELECT state FROM objects WHERE id='old'").fetchone()[0],
+                "deleting",
+            )
+
     def test_idle_cutover(self):
         path = "/coordinator/update"
         target = {"version": "8.0.0"}

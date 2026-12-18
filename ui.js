@@ -1158,6 +1158,7 @@ function measurements(m, job) {
         `<div class="chart"><span>Sample span</span><strong>${duration(rows.at(-1).elapsed)}</strong><small>${rows.length} points</small></div>`,
       ].join("")
     : '<p class="faint">No samples for this attempt yet. Short jobs may finish between samples.</p>';
+  if (m.truncated) $("charts").innerHTML += '<p class="faint">Some samples or RAM alerts were omitted due to rate or storage limits.</p>';
   $("processes").hidden = !m.processes.length;
   $("processes").querySelector("div").innerHTML = m.processes
     .map(
@@ -1213,7 +1214,7 @@ async function inspect(id, background = false) {
     }
     if (since != null && cache.number === number && m.samples.length < 180 &&
         (!m.samples.length || m.samples[0].elapsed > since)) {
-      if (!m.samples.length) {
+      if (!m.samples.length && !m.truncated) {
         cache.ended = j.ended;
         cache.updated = Date.now();
         return;

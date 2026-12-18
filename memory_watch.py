@@ -15,15 +15,21 @@ def show_text(event, last):
     )
 
 
-def observe(job_id, attempt, ram, rss, elapsed, timestamp, previous=None):
-    """Return the active warning, using worker monotonic elapsed time for cadence."""
+def observe(
+    job_id, attempt, ram, rss, elapsed, timestamp, previous=None, *, server_time=False
+):
+    """Use coordinator time for new servers and elapsed for legacy clients."""
     reserved = ram * GIB
     if rss <= reserved:
         return None
     if (
         previous
         and previous["attempt"] == attempt
-        and elapsed < previous["elapsed"] + INTERVAL
+        and (
+            timestamp < previous["time"] + INTERVAL
+            if server_time
+            else elapsed < previous["elapsed"] + INTERVAL
+        )
     ):
         return previous
     ratio = rss / reserved

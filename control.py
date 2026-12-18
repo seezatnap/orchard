@@ -6,6 +6,7 @@ import http.client
 import json
 import logging
 import re
+import shutil
 import sqlite3
 import time
 from urllib.parse import urlsplit
@@ -34,7 +35,7 @@ class Process(Strict):
 class Sample(Strict):
     elapsed: float = Field(ge=0)
     cpu: float = Field(ge=0)
-    rss: int = Field(ge=0)
+    rss: int = Field(ge=0, le=2**63 - 1)
     gpu: float | None = Field(None, ge=0)
     host_gpu: float | None = Field(None, ge=0)
     read: int | None = Field(None, ge=0)
@@ -88,6 +89,7 @@ class LogPage(Strict):
 
 
 class MetricPage(Strict):
+    truncated: bool = False
     attempt: int
     samples: list[dict[str, float | int | None]]
     processes: list[Process]
@@ -141,51 +143,117 @@ def setup(c):
     )
 
 
+# Charge serialized bytes plus fixed row/index overhead. Counters survive
+# reconnects and are released only after observation cleanup removes the rows.
+ATTEMPT_BYTES = 32 * 1024**2
+WORKER_BYTES = 512 * 1024**2
+DISK_RESERVE = 256 * 1024**2
+ROW_COST = 256
+
+
+def telemetry_setup(c):
+    if c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='telemetry'"
+    ).fetchone():
+        return
+    c.execute("""CREATE TABLE telemetry(
+        job TEXT,attempt INTEGER,worker TEXT,used INTEGER DEFAULT 0,
+        elapsed REAL DEFAULT -1,next REAL DEFAULT 0,truncated INTEGER DEFAULT 0,
+        PRIMARY KEY(job,attempt))""")
+    c.execute("CREATE INDEX worker_usage ON telemetry(worker,used)")
+    c.execute(
+        """INSERT INTO telemetry(job,attempt,worker,used,elapsed,next)
+        SELECT x.job,x.attempt,coalesce(a.node,j.node),sum(cost),max(x.elapsed),max(x.time)
+        FROM (SELECT job,attempt,elapsed,time,length(CAST(data AS BLOB))+? cost FROM samples
+              UNION ALL SELECT job,attempt,-1,time,length(CAST(warning||text AS BLOB))+?
+              FROM logs WHERE warning IS NOT NULL) x
+        JOIN jobs j ON j.id=x.job LEFT JOIN attempts a ON a.job=x.job AND a.attempt=x.attempt
+        GROUP BY x.job,x.attempt""",
+        (ROW_COST, ROW_COST),
+    )
+
+
+def disk_available(c):
+    try:
+        path = c.execute("PRAGMA database_list").fetchone()[2]
+        return shutil.disk_usage(path or ".").free >= DISK_RESERVE
+    except OSError:
+        return False
+
+
 def sample(c, job, attempt, metrics, now, ram=None, previous=None):
     if not metrics:
         return
-    # Poll can repeat a sample during an upload or after a slow network round trip.
-    # The worker clock is monotonic within one attempt.
-    inserted = c.execute(
-        """INSERT INTO samples(job,attempt,time,elapsed,data)
-           SELECT ?,?,?,?,? WHERE NOT EXISTS
-           (SELECT 1 FROM samples WHERE job=? AND attempt=? AND elapsed>=?)""",
-        (
-            job,
-            attempt,
-            now,
-            metrics.elapsed,
-            metrics.model_dump_json(),
-            job,
-            attempt,
-            metrics.elapsed,
-        ),
-    ).rowcount
-    if not inserted or ram is None:
-        return
-    active = json.loads(previous) if previous else None
-    warning = memory_watch.observe(
-        job, attempt, ram, metrics.rss, metrics.elapsed, now, active
+    c.execute(
+        """INSERT OR IGNORE INTO telemetry(job,attempt,worker)
+        SELECT id,attempt,node FROM jobs WHERE id=? AND attempt=?""",
+        (job, attempt),
     )
-    if warning is active:
+    key = (job, attempt)
+    worker, used, last, available = c.execute(
+        "SELECT worker,used,elapsed,next FROM telemetry WHERE job=? AND attempt=?", key
+    ).fetchone()
+    if metrics.elapsed <= last:
         return
-    payload = json.dumps(warning) if warning else None
-    c.execute("UPDATE jobs SET memory_warning=? WHERE id=?", (payload, job))
-    if warning:
-        # Recovery can immediately re-arm observe(). Use the last printed event
-        # in this attempt so oscillations and restarts cannot reset the cooldown.
-        last = c.execute(
-            """SELECT warning FROM logs WHERE job=? AND attempt=?
-               AND warning IS NOT NULL AND text!='' ORDER BY id DESC LIMIT 1""",
-            (job, attempt),
-        ).fetchone()
-        visible = memory_watch.show_text(warning, json.loads(last[0]) if last else None)
-        text = "\n" + memory_watch.describe(warning) + "\n" if visible else ""
-        # Coordinator records have their own log IDs. Never advance worker offsets
-        # or consume the console upload quota for a coordinator-generated warning.
+    # Elapsed is only a cursor. The coordinator grants a two-sample burst
+    # and replenishes one slot per second, including across restarts.
+    allowed = available <= now + 1
+    next_slot = max(now, available) + 1 if allowed else available
+    warning = active = json.loads(previous) if previous else None
+    text = payload = None
+    if ram is not None:
+        warning = memory_watch.observe(
+            job,
+            attempt,
+            ram,
+            metrics.rss,
+            metrics.elapsed,
+            now,
+            active,
+            server_time=True,
+        )
+        if warning is not active:
+            payload = json.dumps(warning) if warning else None
+            c.execute("UPDATE jobs SET memory_warning=? WHERE id=?", (payload, job))
+            if warning:
+                last_text = c.execute(
+                    """SELECT warning FROM logs WHERE job=? AND attempt=?
+                   AND warning IS NOT NULL AND text!='' ORDER BY id DESC LIMIT 1""",
+                    key,
+                ).fetchone()
+                visible = memory_watch.show_text(
+                    warning, json.loads(last_text[0]) if last_text else None
+                )
+                text = "\n" + memory_watch.describe(warning) + "\n" if visible else ""
+    data = metrics.model_dump_json()
+    cost = ROW_COST + len(data.encode())
+    if payload:
+        cost += ROW_COST + len(text.encode()) + len(payload.encode())
+    if allowed and used + cost <= ATTEMPT_BYTES:
+        total = (
+            c.execute(
+                "SELECT sum(used) FROM telemetry WHERE worker=?", (worker,)
+            ).fetchone()[0]
+            or 0
+        )
+        allowed = total + cost <= WORKER_BYTES and disk_available(c)
+    else:
+        allowed = False
+    c.execute(
+        """UPDATE telemetry SET elapsed=?,next=?,used=used+?,truncated=max(truncated,?)
+        WHERE job=? AND attempt=?""",
+        (metrics.elapsed, next_slot, cost if allowed else 0, int(not allowed), *key),
+    )
+    if not allowed:
+        return
+    c.execute(
+        "INSERT INTO samples(job,attempt,time,elapsed,data) VALUES(?,?,?,?,?)",
+        (*key, now, metrics.elapsed, data),
+    )
+    if payload:
         c.execute(
             "INSERT INTO logs(job,attempt,time,text,warning) VALUES(?,?,?,?,?)",
-            (job, attempt, now, text, payload),
+            (*key, now, text, payload),
         )
 
 
@@ -255,6 +323,12 @@ def maintain(transaction, stop, days):
                             WHERE o.job=t.job AND o.kind='log' AND pinned=1) LIMIT 5000)""",
                             (now - days * DAY,),
                         )
+                    c.execute(
+                        """DELETE FROM telemetry WHERE job IN (SELECT id FROM jobs WHERE ended<?)
+                        AND NOT EXISTS(SELECT 1 FROM samples s WHERE s.job=telemetry.job AND s.attempt=telemetry.attempt)
+                        AND NOT EXISTS(SELECT 1 FROM logs l WHERE l.job=telemetry.job AND l.attempt=telemetry.attempt AND warning IS NOT NULL)""",
+                        (now - days * DAY,),
+                    )
                     c.execute(
                         "DELETE FROM deliveries WHERE due<? AND status!='pending'",
                         (now - 30 * DAY,),
@@ -440,7 +514,16 @@ def register(app, transaction, admin, reader, worker, snapshot):
                     100 * item["rss"] / (ram * memory_watch.GIB) if ram else None
                 )
                 history.append(dict(item, time=r["time"]))
-            return {"attempt": number, "samples": history, "processes": processes}
+            truncated = c.execute(
+                "SELECT truncated FROM telemetry WHERE job=? AND attempt=?",
+                (uid, number),
+            ).fetchone()
+            return {
+                "attempt": number,
+                "samples": history,
+                "processes": processes,
+                "truncated": bool(truncated and truncated[0]),
+            }
 
     @app.get("/webhook")
     def webhook(who=admin):
