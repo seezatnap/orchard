@@ -99,6 +99,24 @@ class Coordinator(unittest.TestCase):
 
 
 class Integration(Coordinator):
+    def test_inline_project_admission_and_replay(self):
+        import base64
+        from test_agent import tar, zipped
+
+        for make in (tar, zipped):
+            blob = base64.b64encode(make({"src/orchard.db": b"inert"})).decode()
+            self.rejected(
+                422, self.user.call, "/jobs", {"command": "true", "bundle": blob}
+            )
+        uid = self.user.run("true")
+        self.user.cancel(uid)
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute(
+                "UPDATE jobs SET bundle=?,spec=json_set(spec,'$.project',json('{}')) WHERE id=?",
+                (blob, uid),
+            )
+        self.rejected(422, self.user.retry, uid)
+
     def test_worker_platform(self):
         p = {"host": "build", "cpu": 1, "ram": 2, "active": {}}
         self.assertTrue(self.worker.call("/poll", p)["worker_platform"])

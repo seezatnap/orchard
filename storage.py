@@ -234,7 +234,7 @@ class Store:
                 # Match only server-validated, still accessible inputs. Claim
                 # the requested window under the same lock used by cleanup.
                 match = c.execute(
-                    """SELECT id,reuse_until FROM objects WHERE sha256=:digest AND size=:size
+                    """SELECT id,reuse_until,validation FROM objects WHERE sha256=:digest AND size=:size
                        AND validation IS NOT NULL AND json_extract(validation,'$.bytes')<=:limit
                        AND """
                     + AVAILABLE_SOURCE
@@ -246,7 +246,7 @@ class Store:
                         limit=self.file_limit,
                     ),
                 ).fetchone()
-                if match:
+                if match and projects.checked_manifest(json.loads(match["validation"])):
                     until = match["reuse_until"]
                     if reuse_hours:
                         until = max(until or 0, now + reuse_hours * 3600)

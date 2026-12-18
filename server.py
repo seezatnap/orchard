@@ -1168,8 +1168,8 @@ def validate_project(bundle, source, who, required, retained=False):
         raise HTTPException(413, "Project exceeds the R2 per-file limit")
     # Already validated archives only need metadata checks. A parallel sweep
     # should not compete for the two download and decompression slots.
-    if row["validation"]:
-        project = json.loads(row["validation"])
+    project = json.loads(row["validation"]) if row["validation"] else None
+    if projects.checked_manifest(project):
         projects.check_required(set(project.pop("paths")), required)
         if project["bytes"] > store.file_limit:
             raise HTTPException(413, "Expanded project exceeds the current R2 limit")
@@ -1381,9 +1381,12 @@ def retry(uid: str, opts: Retry, who=user):
         check_owner(c, uid, who)
     # Inputs from earlier releases predate the format check. Only use a source
     # taken from the authorized, retained job, never a client-provided ID.
-    if (r["bundle"] or spec.get("source")) and not spec.get("project"):
+    if r["bundle"] or spec.get("source"):
+        required = list(spec.get("required", []))
+        if spec.get("requirements"):
+            required.append(spec["requirements"])
         spec["project"] = validate_project(
-            r["bundle"], spec.get("source"), who, [], retained=True
+            r["bundle"], spec.get("source"), who, required, retained=True
         )
     if opts.target is not None:
         spec["target"] = opts.target

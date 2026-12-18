@@ -348,6 +348,32 @@ class R2(Coordinator):
         self.assertEqual(download().returncode, 2)
         self.assertEqual(archive.read_bytes(), b"existing")
 
+    def test_input_policy_and_cached_manifest(self):
+        from test_agent import zipped
+
+        path = self.dir / "input.zip"
+        path.write_bytes(zipped({"orchard.db-shm": "inert"}))
+        self.rejected(400, transfers.upload, self.user, path, "input.zip", "source")
+        with self.transaction() as (c, _):
+            self.assertFalse(
+                c.execute("SELECT 1 FROM objects WHERE state!='deleting'").fetchone()
+            )
+        path.write_bytes(zipped({"clean": "data"}))
+        oid = self.user.upload_source(path)
+        with self.transaction() as (c, _):
+            c.execute(
+                "UPDATE objects SET validation=json_set(validation,'$.paths[0]','nested/id_rsa') WHERE id=?",
+                (oid,),
+            )
+        self.rejected(422, self.user.run, "true", source=oid)
+        self.rejected(422, self.user.upload_source, path)
+        with self.transaction() as (c, _):
+            c.execute(
+                "UPDATE objects SET validation=json_remove(validation,'$.paths') WHERE id=?",
+                (oid,),
+            )
+        self.assertTrue(self.user.run("true", source=oid))
+
     def test_source_digest_only_reuses_available_same_key_archives(self):
         path = self.dir / "data.zip"
         with zipfile.ZipFile(path, "w") as z:

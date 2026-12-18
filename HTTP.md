@@ -180,3 +180,7 @@ Both heartbeat routes accept at most 1,024 active entries. Cancellation requests
 Untrusted attempts, even with recovery enabled, end as lost after their timeout plus 30 minutes for final transfers. Trusted running attempts retain negotiated outage recovery. Only a full inventory can reconcile missing attempts. The coordinator clock controls deadlines and sample admission. Worker elapsed time remains the metrics cursor.
 
 Metrics accept one sample per second with a burst of two. Retained samples and generated warning records share a 32 MiB budget per attempt and 512 MiB per worker, charged as UTF-8 payload plus 256 bytes per row. Below 256 MiB free on the database volume, optional history is skipped. GET /jobs/{id}/metrics includes truncated=true when points or alerts were omitted. Live RAM warning state and ordinary console offsets continue independently.
+
+### Project admission
+
+Project inputs are checked by archive content regardless of the extension. A blocked member returns `sensitive_project_path` with a relative path and remediation. Inline submissions and replay return 422. R2 multipart completion returns 400 after transfer and schedules deletion. Cached manifests are checked again. Old sources without complete manifests need full validation before admission and cannot satisfy a digest-only lookup. Browser and direct API clients should review inputs before upload. The coordinator cannot recall bytes already transferred.

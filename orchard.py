@@ -237,11 +237,17 @@ class Client:
             with tempfile.TemporaryDirectory(prefix="orchard-project-") as tmp:
                 archive = Path(project)
                 limit = limits.get("file_limit", projects.INLINE)
+                if archive.is_symlink():
+                    raise ValueError(
+                        "Choose a regular project archive or directory, not a symlink."
+                    )
                 if archive.is_dir():
                     archive = Path(tmp) / "project.zip"
                     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
                         for f in files(Path(project), True, limit):
                             z.write(f, f.relative_to(project))
+                else:
+                    projects.check_input(archive.name)
                 projects.check_archive_size(archive.stat().st_size, limits)
                 metadata = projects.inspect_project(
                     archive,
@@ -288,6 +294,10 @@ class Client:
                 "Reusable sources require an R2 coordinator running Orchard 0.6.6 or newer."
             )
         archive = Path(archive)
+        if archive.is_symlink() or not archive.is_file():
+            raise ValueError("Choose a regular project archive.")
+        projects.check_input(archive.name)
+        projects.check_archive_size(archive.stat().st_size, limits)
         projects.inspect_project(archive, limits["file_limit"])
         return transfers.upload(
             self,
@@ -714,6 +724,8 @@ def files(folder, project, limit):
             f = Path(root) / name
             if f.is_symlink() or not f.is_file() or (project and name.startswith(".")):
                 continue
+            if project:
+                projects.check_input(f.relative_to(folder).as_posix())
             count += 1
             total += f.stat().st_size
             if total > limit or count > 5000:

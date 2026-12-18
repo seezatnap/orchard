@@ -266,3 +266,9 @@ python3 orchard-agent.pyz check --project /tmp/original.archive --require src/ma
 ```
 
 Orchard retains failed and lost job inputs for seven days. The original key or an administrator can download them from job details. `retry JOB_ID` repeats the original command and inputs. To correct a project or command, submit a new job. Successful and cancelled jobs release their input reference unless you requested `--keep-project`, which retains it indefinitely. A reusable R2 source can outlive that reference. Outputs have their own retention policy. Already discarded inputs cannot be recovered.
+
+### Review the selected inputs offline
+
+Run `python3 orchard-agent.pyz check --project . --include src --include training.db --json` and inspect `project.paths` before submitting. The list includes requirements and discovered C++ files when those options are used. Repeat the same selection on submission. A clean subset can coexist with private files outside it.
+
+The agent and SDK skip hidden entries and symlinks when walking directories. Explicit selections and prebuilt archives are checked too. Orchard refuses likely key files, SSH identities, configured key and state filenames, the coordinator database, journals and backups. A `sensitive_project_path` error identifies the relative path. Remove it, narrow the selection or rebuild the archive. Filename checks cannot detect every secret. Review file contents yourself. Orchard does not use `.gitignore` as a security policy.

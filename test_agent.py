@@ -339,6 +339,62 @@ class DownloadRecovery(unittest.TestCase):
 
 
 class Archives(unittest.TestCase):
+    def test_sensitive_projects_never_uploaded(self):
+        client = Client("http://localhost", "fake")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            (root / "src").mkdir(parents=True)
+            archive = Path(tmp) / "misleading.bin"
+            with patch.dict(
+                os.environ,
+                {
+                    "ORCHARD_DB": str(root / "state.sqlite"),
+                    "ORCHARD_KEY_FILE": str(root / "bearer"),
+                },
+            ):
+                for name in (
+                    "orchard.db",
+                    "ORCHARD.DB-wal",
+                    "orchard.db-shm",
+                    "orchard.db-journal",
+                    "orchard.db.before-0.6.26-test",
+                    "id_ED25519",
+                    "id_ecdsa",
+                    "k.PEM",
+                    "k.key",
+                    "k.pfx",
+                    "state.sqlite-wal",
+                    "bearer",
+                ):
+                    path = root / "src" / name
+                    path.write_text("inert")
+                    limits = {
+                        "backend": "r2",
+                        "file_limit": 100000,
+                        "source_reuse": True,
+                        "source_digest_lookup": True,
+                    }
+                    with (
+                        patch.object(client, "call", return_value=limits) as api,
+                        patch("transfers.upload") as upload,
+                    ):
+                        with self.assertRaisesRegex(
+                            projects.InvalidProject, "src/"
+                        ) as err:
+                            client.run("true", project=root)
+                        self.assertNotIn(tmp, str(err.exception))
+                        for make in (tar, zipped):
+                            archive.write_bytes(make({"src/" + name: b"inert"}))
+                            with self.assertRaises(projects.InvalidProject):
+                                client.upload_source(archive)
+                            with self.assertRaises(projects.InvalidProject):
+                                client.run("true", project=archive)
+                        upload.assert_not_called()
+                        self.assertTrue(
+                            all(c.args[0] == "/storage" for c in api.call_args_list)
+                        )
+                    path.unlink()
+
     def test_inline_size_before_read(self):
         storage = {"backend": "local"}
         projects.check_archive_size(projects.INLINE_ARCHIVE, storage)
@@ -680,6 +736,46 @@ class Agent(Coordinator):
                 self.assertEqual(error["code"], "too_large")
                 self.assertIn("upload-source", error["hint"])
                 self.assertIn("12 MiB", error["hint"])
+
+    def test_bundled_input_policy(self):
+        root = self.dir / "fixture"
+        root.mkdir()
+        (root / "training.db").write_text("ok")
+        (root / "orchard.db").write_text("inert")
+        (root / "main.cpp").write_text('#include "orchard.db"')
+        cli = self.dir / "agent.pyz"
+        cli.write_bytes(self.user.call("/orchard-agent.pyz", raw=True))
+
+        def invoke(*args):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli),
+                    "check",
+                    "--json",
+                    "--project",
+                    str(root),
+                    *args,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotIn(str(root), proc.stdout)
+            return json.loads(proc.stdout)
+
+        cases = [
+            [],
+            ["--include", "orchard.db"],
+            ["--include", "training.db", "--requirements", "orchard.db"],
+        ]
+        if shutil.which("c++"):
+            cases.append(["--cpp", "main.cpp"])
+        for args in cases:
+            self.assertEqual(invoke(*args)["error"]["code"], "sensitive_project_path")
+        self.assertEqual(
+            invoke("--include", "training.db")["project"]["paths"], ["training.db"]
+        )
 
     def test_run_json_pipeline(self):
         bundle = self.dir / "cli.pyz"

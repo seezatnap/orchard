@@ -319,11 +319,16 @@ def package(args, tmp, limit, storage=None):
                 "Specify --project DIR or --project ARCHIVE for project options."
             )
         return None, None
+    if args.project.is_symlink():
+        raise ValueError(
+            "Choose a regular project archive or directory, not a symlink."
+        )
     root = args.project.resolve()
     required = args.require + ([args.requirements] if args.requirements else [])
     if root.is_file():
         if args.include:
             raise ValueError("Use --project DIR to select files with --include.")
+        projects.check_input(root.name, args.key_file)
         archive = root
     else:
         archive = tmp / "project.zip"
@@ -346,14 +351,8 @@ def package(args, tmp, limit, storage=None):
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for path in sorted(selected):
                 rel = path.relative_to(root)
-                if (
-                    not path.is_file()
-                    or path == archive
-                    or any(c.startswith(".") for c in rel.parts)
-                    or path.suffix.lower() in (".key", ".pem", ".p12", ".pfx")
-                    or path.name in ("id_rsa", "id_ed25519")
-                    or (args.key_file and args.key_file.resolve() == path)
-                ):
+                projects.check_input(rel.as_posix(), args.key_file)
+                if not path.is_file() or path.is_symlink() or path == archive:
                     raise ValueError(
                         f"Refusing sensitive, hidden or non-regular path {rel}. Stage a clean project or narrow --include."
                     )
@@ -371,7 +370,14 @@ def package(args, tmp, limit, storage=None):
     )
     if extract:
         extract.mkdir()
-    meta = projects.inspect_project(archive, limit, folder=extract, required=required)
+    meta = projects.inspect_project(
+        archive,
+        limit,
+        folder=extract,
+        required=required,
+        key_file=args.key_file,
+        include_paths=args.action == "check",
+    )
     if extract:
         list(dependencies(extract.resolve(), args, extracted=True))
         meta["cpp_checked"] = args.cpp

@@ -117,3 +117,7 @@ Orchard 0.6.4 can reuse prebuilt Python environments and datasets. This option s
 5. Keep each version identical on all participating Macs. Publish changes under a new name and reconnect after draining. The worker rechecks the resource root and Python launch files before use. It does not hash the contents or monitor edits to individual files. Retire old versions after draining and checking queued jobs and retries. Operators manage disk space and removal. R2 retention does not copy or expire local resources.
 
 Read-only reuse protects shared files from ordinary writes. Native commands still run as the logged-in worker user and can access its home directory and network. See [agent examples](AGENT.md#reuse-a-python-environment-or-dataset).
+
+### Protect local project data
+
+Keep coordinator state, backups and credentials outside project roots. The [agent input review](AGENT.md#review-the-selected-inputs-offline) covers directories, ZIP and tar.gz. Names matching `ORCHARD_KEY_FILE`, `ORCHARD_DB` and `ORCHARD_STORAGE_CONFIG` are reserved when configured, including database sidecars. Project checks apply to trusted and untrusted destinations alike. Artifact collection has separate rules. Never write secrets to the output directory.

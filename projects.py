@@ -1,6 +1,7 @@
 """One project format policy for the coordinator, agent and worker (Python 3.9+)."""
 
 import gzip
+import os
 import re
 import shutil
 import stat
@@ -90,10 +91,57 @@ def relative(name):
         or any(len(part.encode(errors="replace")) > 255 for part in p.parts)
     ):
         raise InvalidProject(
-            f"Unsafe or unsupported path {name[:160]!r}.",
+            "Unsafe or unsupported archive path.",
             "Use short relative paths without '..', drive letters or backslashes.",
         )
     return str(p)
+
+
+def check_input(name, key_file=None):
+    """Apply only to selected project inputs, never job results."""
+    path = PurePosixPath(relative(name))
+    leaf = path.name.casefold()
+    databases = {"orchard.db"}
+    if os.getenv("ORCHARD_DB"):
+        databases.add(Path(os.environ["ORCHARD_DB"]).name.casefold())
+    private = {
+        Path(p).name.casefold()
+        for p in (
+            key_file,
+            os.getenv("ORCHARD_KEY_FILE"),
+            os.getenv("ORCHARD_STORAGE_CONFIG"),
+        )
+        if p and str(p) != os.devnull
+    }
+    if (
+        any(part.startswith(".") for part in path.parts)
+        or leaf in private
+        or leaf.endswith((".key", ".pem", ".p12", ".pfx", ".coordinator.lock"))
+        or re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519|ecdsa_sk|ed25519_sk|xmss)", leaf)
+        or any(leaf == db or leaf.startswith((db + "-", db + ".")) for db in databases)
+    ):
+        raise InvalidProject(
+            f"Refusing likely credentials, hidden files or coordinator state at {str(path)!r}.",
+            "Remove this file from the archive or use --include to select only clean project files.",
+            "sensitive_project_path",
+        )
+
+
+def checked_manifest(metadata):
+    """Old records without a complete manifest must be inspected again."""
+    if not isinstance(metadata, dict):
+        return False
+    paths = metadata.get("paths")
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or len(paths) != metadata.get("files")
+        or not all(isinstance(p, str) for p in paths)
+    ):
+        return False
+    for name in paths:
+        check_input(name)
+    return True
 
 
 class Limited:
@@ -122,6 +170,8 @@ def inspect_project(
     required=(),
     *,
     include_paths=False,
+    key_file=None,
+    result_zip=False,
 ):
     """Read every regular file, including checksums, before accepting the archive."""
     names, seen = set(), {}
@@ -151,6 +201,8 @@ def inspect_project(
             return
         if path == "." or (directory and size):
             raise InvalidProject(f"Invalid archive entry {name[:160]!r}.")
+        if not result_zip:
+            check_input(path, key_file)
         parts = path.split("/")
         for n in range(1, len(parts) + 1):
             part = "/".join(parts[:n])
@@ -218,7 +270,7 @@ def inspect_project(
                             mode,
                             lambda item=item: archive.open(item),
                         )
-            elif magic[:2] == b"\x1f\x8b":
+            elif not result_zip and magic[:2] == b"\x1f\x8b":
                 fmt = "tar.gz"
                 with gzip.GzipFile(fileobj=raw) as gz:
                     stream = Limited(gz, limit, check)
