@@ -722,6 +722,8 @@ function keys(worker) {
                 (k.untrusted ? '<small class="overrun">Untrusted</small>' : "") +
                 (data.worker_trust && ["submit", "agent"].includes(k.role)
                   ? '<button data-permission="' + k.id + '">' + (k.allow_untrusted ? "Block untrusted" : "Allow untrusted") + "</button>" : "") +
+                (["agent", "submit"].includes(k.role)
+                  ? '<button data-stop="yes" data-revoke="' + k.id + '">Revoke &amp; stop</button>' : "") +
                 '<button class="push" data-revoke="' +
                 k.id +
                 '">Revoke</button></div>',
@@ -1409,13 +1411,15 @@ document.addEventListener("click", async (e) => {
     target.textContent = "Copied";
     setTimeout(() => (target.textContent = old), 1200);
   }
-  if (
-    revoke &&
-    confirm(
-      "Revoke this key? For a worker, targeted queued jobs will be cancelled and active work may be interrupted.",
-    )
-  ) {
-    await api("/keys/" + revoke, null, "DELETE");
+  if (revoke) {
+    const stop = target.dataset.stop === "yes";
+    const key = data.keys.find(k => k.id === revoke);
+    const message = ["agent", "submit"].includes(key.role)
+      ? "Both options cancel queued jobs and prevent retries. Revoke lets active attempts finish. Revoke & stop requests immediate termination. " +
+        (stop ? "Revoke and stop active jobs now?" : "Revoke and let active jobs finish?")
+      : "Revoke this key? For a worker, targeted queued jobs will be cancelled and active work may be interrupted.";
+    if (!confirm(key.name + " — " + message)) return;
+    await api("/keys/" + revoke + (stop ? "?cancel_active=true" : ""), null, "DELETE");
     $("modal").close();
     refresh();
   }

@@ -339,6 +339,31 @@ def docs_js():
 root = os.environ["ORCHARD_ADMIN"]
 if len(root) < 32:
     raise RuntimeError("Set a random ORCHARD_ADMIN of at least 32 characters")
+# A missing attribution field is a pre-identity job. A recorded key that
+# no longer exists cannot authorize future attempts, even on trusted hosts.
+REVOKED_OWNER = """json_type(spec,'$.agent.id') IS NOT NULL
+    AND json_extract(spec,'$.agent.id') IS NOT 'admin'
+    AND NOT EXISTS (SELECT 1 FROM keys k
+        WHERE k.id=json_extract(jobs.spec,'$.agent.id') AND k.role IN ('agent','submit'))"""
+
+
+def cancel_pending(c, now, condition, args=(), reason="Submitting key revoked"):
+    return c.execute(
+        f"""UPDATE jobs SET state='cancelled',ended=?,reason=?,
+                 bundle=CASE WHEN replayable THEN bundle ELSE '' END
+                 WHERE state='queued' AND ({condition}) RETURNING id""",
+        (now, reason, *args),
+    ).fetchall()
+
+
+def stop_attempts(c, now, grace, condition, args):
+    c.execute(
+        f"""UPDATE jobs SET grace=CASE WHEN state='running' THEN ? ELSE min(grace,?) END,
+               state='stopping' WHERE state IN ('running','stopping') AND ({condition})""",
+        (grace, grace, *args),
+    )
+
+
 db = os.getenv("ORCHARD_DB", "orchard.db")
 os.umask(0o077)
 with closing(sqlite3.connect(db)) as conn, conn:
@@ -389,6 +414,7 @@ with closing(sqlite3.connect(db)) as conn, conn:
         "CREATE INDEX IF NOT EXISTS active_artifact_inputs ON jobs(json_extract(spec,'$.input_artifact')) WHERE ended IS NULL"
     )
     control.setup(conn)
+    cancel_pending(conn, time.time(), REVOKED_OWNER)
 
 
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)
@@ -681,12 +707,20 @@ def set_untrusted_access(
 
 
 @app.delete("/keys/{uid}")
-def revoke(uid: str, who=admin):
+def revoke(uid: str, who=admin, cancel_active: bool = False):
+    """Cancel queued submissions and prevent retries. Optionally stop active submissions too."""
     with transaction(notify=None) as (c, now):
-        if not c.execute("DELETE FROM keys WHERE id=?", (uid,)).rowcount:
+        key = c.execute("SELECT role FROM keys WHERE id=?", (uid,)).fetchone()
+        if not key:
             raise HTTPException(
                 404, "Key not found or already revoked. Check the ID in Access keys."
             )
+        c.execute("DELETE FROM keys WHERE id=?", (uid,))
+        if key["role"] in ("agent", "submit"):
+            owned = "json_extract(spec,'$.agent.id')=?"
+            cancel_pending(c, now, owned, (uid,))
+            if cancel_active:
+                stop_attempts(c, now, 0, owned, (uid,))
         c.execute("DELETE FROM worker_updates WHERE worker=?", (uid,))
         c.execute("DELETE FROM worker_pauses WHERE worker=?", (uid,))
         c.execute("DELETE FROM gpu_reserves WHERE worker=?", (uid,))
@@ -1980,17 +2014,8 @@ def cancel(uid: str, opts: Cancel | None = None, who=user):
         check_owner(c, uid, who)
         if not c.execute("SELECT id FROM jobs WHERE id=?", (uid,)).fetchone():
             raise HTTPException(404, "Job not found")
-        c.execute(
-            """UPDATE jobs SET state='cancelled',ended=?,reason='Cancelled before start',
-                     bundle=CASE WHEN replayable THEN bundle ELSE '' END
-                     WHERE id=? AND state='queued'""",
-            (now, uid),
-        )
-        c.execute(
-            """UPDATE jobs SET grace=CASE WHEN state='running' THEN ? ELSE min(grace,?) END,
-               state='stopping' WHERE id=? AND state IN ('running','stopping')""",
-            (opts.grace, opts.grace, uid),
-        )
+        cancel_pending(c, now, "id=?", (uid,), "Cancelled before start")
+        stop_attempts(c, now, opts.grace, "id=?", (uid,))
     return {"ok": True}
 
 
@@ -2164,6 +2189,7 @@ def poll(p: Poll, node=worker):
             and ram > 0
             and (not store.enabled or p.r2)
         ):
+            changed.update(r[0] for r in cancel_pending(c, now, REVOKED_OWNER))
             for r in c.execute(
                 "SELECT id,spec,attempt" + DISPATCH_ORDER,
                 (now,),
@@ -2339,6 +2365,9 @@ def finish(uid: str, f: Finish, node=worker):
             and f.command_failed
             and phase == "execution"
             and row["attempt"] <= spec.get("retries", 0)
+            and not c.execute(
+                f"SELECT 1 FROM jobs WHERE id=? AND {REVOKED_OWNER}", (uid,)
+            ).fetchone()
             and (
                 not spec["target"]
                 or c.execute(

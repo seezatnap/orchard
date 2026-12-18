@@ -43,7 +43,7 @@ python3 orchard-agent.pyz run 'echo "$ORCHARD_JOB_ID"' --json
 python3 orchard-agent.pyz jobs --agent compiler-01
 ```
 
-Use the admin terminal to run `python3 orchard-agent.pyz revoke KEY_ID`. Revocation blocks future requests and preserves attribution on past jobs. It does not stop running commands. Jobs using the same key will share one identity. Older jobs may have no attribution.
+Use the admin terminal to run `python3 orchard-agent.pyz revoke KEY_ID`. Revocation blocks future requests, cancels queued submissions including delayed retries, and preserves attribution. Active attempts can finish once. Use `revoke KEY_ID --cancel-active` for emergency rotation to request an immediate stop as well. Jobs using the same key will share one identity. Older jobs may have no attribution.
 
 ## Check a project before uploading
 

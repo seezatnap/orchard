@@ -185,6 +185,12 @@ def parser():
     for action in ("status", "logs", "cancel", "retry", "inputs", "revoke"):
         q = sub.add_parser(action)
         q.add_argument("id", help="Key ID" if action == "revoke" else "Job ID")
+        if action == "revoke":
+            q.add_argument(
+                "--cancel-active",
+                action="store_true",
+                help="Revoking a submitting key cancels queued jobs and prevents retries. By default active attempts may finish. This option requests an immediate stop too.",
+            )
         if action == "inputs":
             q.add_argument("out", type=Path)
     q = sub.add_parser(
@@ -626,7 +632,10 @@ def execute(a, tmp):
     if action in ("wait", "watch"):
         return watch(c, a.id, a.json)
     if action == "revoke":
-        return c.call("/keys/" + a.id, method="DELETE")
+        return c.call(
+            "/keys/" + a.id + ("?cancel_active=true" if a.cancel_active else ""),
+            method="DELETE",
+        )
     if action == "inputs":
 
         def fetch():

@@ -13,6 +13,53 @@ from worker import serve
 
 
 class Controls(Coordinator):
+    def test_revocation_blocks_future_starts(self):
+        target = self.admin.fleet()["keys"][0]["id"]
+        remote = self.admin.call(
+            "/keys", dict(role="worker", name="outside", untrusted=True)
+        )
+        p = dict(host="ci", cpu=4, ram=8, observations=True, active={})
+        for role in ("agent", "submit"):
+            key = self.admin.call(
+                "/keys", dict(role=role, name="same", allow_untrusted=True)
+            )
+            owner = Client(self.url, key["key"])
+            path = "/keys/" + key["id"]
+            run = owner.run("true", retries=1)
+            lease = self.worker.call("/poll", p)["job"]["lease"]
+            delayed = owner.run("true", retries=1, backoff=300)
+            other = self.worker.call("/poll", p)["job"]
+            fail = dict(code=1, log="", command_failed=True)
+            self.worker.call("/finish/" + delayed, dict(fail, lease=other["lease"]))
+            waiting = [
+                delayed,
+                owner.run("true"),
+                owner.run("true", target=target),
+                owner.run("true", target=remote["id"], sensitive=False),
+            ]
+            same = self.admin.call("/keys", dict(role=role, name="same"))
+            good = Client(self.url, same["key"]).run("true")
+            updates = self.admin.wait_updates(waiting[1])
+            self.assertEqual(next(updates)["state"], "queued")
+            self.assertEqual(self.admin.call(path, method="DELETE"), {"ok": True})
+            self.assertEqual([x["state"] for x in updates if x["ended"]], ["cancelled"])
+            self.assertEqual(len(self.admin.status(waiting[1])["attempts"]), 1)
+            self.rejected(401, owner.fleet)
+            for uid in waiting:
+                j = self.admin.status(uid)
+                self.assertEqual(j["state"], "cancelled")
+                self.assertIn("revoked", j["reason"])
+                self.assertEqual(j["agent"]["id"], key["id"])
+            self.assertIsNone(Client(self.url, remote["key"]).call("/poll", p)["job"])
+            self.worker.call("/finish/" + run, dict(fail, lease=lease))
+            self.assertEqual(self.admin.status(run)["state"], "failed")
+            self.assertEqual(self.worker.call("/poll", p)["job"]["id"], good)
+            self.admin.call(
+                "/keys/" + same["id"] + "?cancel_active=true", method="DELETE"
+            )
+            self.assertEqual(self.admin.status(good)["state"], "stopping")
+            self.assertEqual(self.admin.status(good)["grace"], 0)
+
     def test_untrusted_worker_routing(self):
         issue = self.admin.call(
             "/keys", {"role": "worker", "name": "external", "untrusted": True}

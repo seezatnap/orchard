@@ -40,7 +40,13 @@ class Coordinator(unittest.TestCase):
             port = s.getsockname()[1]
         self.url = "http://127.0.0.1:" + str(port)
         self.admin = Client(self.url, secrets.token_hex(32))
-        server = subprocess.Popen(
+        self.start_server()
+        self.worker = self.issue("worker")
+        self.user = self.issue("submit")
+
+    def start_server(self):
+        port = int(self.url.rsplit(":", 1)[1])
+        self.server = server = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -65,8 +71,13 @@ class Coordinator(unittest.TestCase):
                 break
             except URLError:
                 time.sleep(0.05)
-        self.worker = self.issue("worker")
-        self.user = self.issue("submit")
+        else:
+            self.fail("Coordinator failed to start")
+
+    def restart(self):
+        self.server.terminate()
+        self.server.wait(10)
+        self.start_server()
 
     def issue(self, role):
         return Client(

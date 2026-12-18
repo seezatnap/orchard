@@ -95,7 +95,7 @@ Use the `Authorization: Bearer` header for API calls. Keep keys out of URLs, com
 
 ## Revoke or rotate a key
 
-Create a replacement key, switch the client to it and revoke the old key in **Access keys**. For workers, use **Spin down** in Fleet and wait for jobs and uploads to finish first. Revoking a worker cancels queued jobs targeted to it. A disconnected worker may continue computing until it reconnects or the command times out.
+Create a replacement key, switch the client to it and revoke the old key in **Access keys**. For workers, use **Spin down** in Fleet and wait for jobs and uploads to finish first. For agent and submitter keys, **Revoke** cancels queued work and disables automatic retries. Active attempts may finish. **Revoke & stop** also requests an immediate stop. A replacement key with the same name is a separate identity. Upgrading cancels queued jobs with deleted owners. Admin and older unattributed jobs remain eligible. Revoking a worker cancels queued jobs targeted to it. A disconnected worker may continue computing until it reconnects or the command times out.
 
 To rotate the admin key, drain the workers, stop the server, update the key in the coordinator app and start the server again. Keep a backup of the new key. Changing the admin key leaves separately issued keys valid.
 

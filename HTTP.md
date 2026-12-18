@@ -168,3 +168,7 @@ Use the returned `next` as the next `after` value. Read until `done` is true. Fo
 ## Endpoints
 
 Select an operation to inspect parameters, request bodies and responses. Job updates from workers require the assigned lease. Use the OpenAPI schema to generate a client.
+
+### Key rotation
+
+Admin-only `DELETE /keys/{id}` cancels queued submissions by that key and prevents automatic retries. Active attempts may finish. Add `?cancel_active=true` to request immediate cancellation as well. Both return `{"ok":true}`. Manual reruns require a current authorized caller and eligible inputs. Removing untrusted dispatch permission alone leaves the queue intact.

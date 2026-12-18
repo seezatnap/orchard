@@ -18,6 +18,47 @@ class Resilience(Coordinator):
         self.policy = {"cpu": 2, "ram": 4, "gpu": False, "host": "ci"}
         self.poll = dict(self.policy, active={}, observations=True)
 
+    def test_missing_identity_and_legacy(self):
+        missing = self.user.run("missing")
+        legacy = self.admin.run("legacy")
+        with closing(sqlite3.connect(self.dir / "test.db")) as db, db:
+            db.execute("DELETE FROM keys WHERE role='submit'")
+            db.execute(
+                "UPDATE jobs SET spec=json_remove(spec,'$.agent') WHERE id=?", (legacy,)
+            )
+        self.restart()
+        self.assertEqual(self.admin.status(missing)["state"], "cancelled")
+        self.assertEqual(self.worker.call("/poll", self.poll)["job"]["id"], legacy)
+        self.assertEqual(self.admin.status(missing)["state"], "cancelled")
+
+    def test_revoke_poll_race(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from orchard import Client
+
+        for _ in range(4):
+            key = self.admin.call("/keys", dict(role="agent", name="race"))
+            uid = Client(self.url, key["key"]).run("true")
+            gate = threading.Barrier(2)
+
+            def poll():
+                gate.wait()
+                return self.worker.call("/poll", self.poll)["job"]
+
+            with ThreadPoolExecutor() as pool:
+                future = pool.submit(poll)
+                gate.wait()
+                self.admin.call("/keys/" + key["id"], method="DELETE")
+                job = future.result()
+            if job:
+                self.assertEqual(job["id"], uid)
+                self.worker.call(
+                    "/finish/" + uid, dict(lease=job["lease"], code=0, log="")
+                )
+            self.assertEqual(
+                self.admin.status(uid)["state"], "succeeded" if job else "cancelled"
+            )
+            self.assertIsNone(self.worker.call("/poll", self.poll)["job"])
+
     def test_dashboard_reads_during_write_and_compact_payload(self):
         for i in range(12):
             uid = self.user.run("echo " + str(i) + "x" * 1024)
