@@ -329,7 +329,8 @@ class Controls(Coordinator):
         )
         self.until(lambda: job.processes())
         self.assertGreater(job.metrics()["samples"][-1]["rss"], 0)
-        self.assertTrue(list(job.logs(q="ready")))
+        # The metrics poll can finish before the journal's first batch.
+        self.until(lambda: list(job.logs(q="ready")))
         job.terminate(5)
         self.until(lambda: job.status()["ended"])
         self.assertEqual(job.status()["state"], "cancelled")
