@@ -14,7 +14,16 @@ This updates the Python job engine under the existing worker account. The local 
 
 **Drain fleet** pauses new assignments across all machines. Agents can still submit jobs. Running work and uploads continue. **Resume dispatch** or a coordinator restart clears the fleet pause. Machines you spun down individually stay paused.
 
-**Update the coordinator** · For the first upgrade to 0.6.24, drain the fleet and wait for jobs and transfers to finish. Back up the database and keep the existing credentials and address. Upgrade workers next. Only new jobs with `hold_lease: true` can wait through a longer coordinator outage. Keep their worker processes running. Check [reconnection behavior](OPERATIONS.md#reconnecting-to-the-fleet) before later upgrades.
+### Update the coordinator
+
+Install the [Mac coordinator manually](OPERATIONS.md#upgrade-from-an-earlier-release) once to get 0.6.25 or newer. Keep **Orchard Coordinator.app** in a writable folder on Apple silicon, with its database outside the app. Standalone Python and Docker servers use manual upgrades.
+
+1. Sign in as an admin. When GitHub has a newer stable release with a coordinator ZIP and checksum, choose **Update** beside the version at the top of the dashboard. Check the target version and confirm.
+2. Dispatch continues while Orchard downloads and checks the release, SHA-256, app identity, version and code signature. The build is ad-hoc signed. This trusts the GitHub release publisher.
+3. Orchard pauses new assignments and shows the remaining jobs and pending uploads. Submissions queue. A disconnected job awaiting reconnection or an unfinished upload can delay the update. **Cancel update** before installation to remove the update pause. Any separate fleet drain stays in effect.
+4. Once idle, the server briefly goes offline to back up SQLite, replace the app and relaunch with the saved settings. Workers stay online. Dispatch resumes after restart, except on machines spun down individually. Check for a Keychain prompt on the Mac if the dashboard takes time to reconnect. Confirm the new version in the top bar.
+
+The previous app stays alongside the new one with a `.before-VERSION` suffix. The private SQLite snapshot is beside the database with a `.before-VERSION-` suffix and a random identifier. Keep both until you verify the upgrade. If macOS rejects the launch command, Orchard restores the previous app. If the new app opens but cannot start its server, check its Activity tab and Keychain access on the Mac before considering a manual restore.
 
 ## Enroll external workers
 

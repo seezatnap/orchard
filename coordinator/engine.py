@@ -40,7 +40,7 @@ def stats(database):
         }
 
 
-async def run(server, listener, database):
+async def run(server, listener, database, service):
     # The controller closes its pipe on Stop, Quit or an unexpected exit.
     loop = asyncio.get_running_loop()
 
@@ -58,6 +58,19 @@ async def run(server, listener, database):
         while not task.done():
             if not server.should_exit:
                 try:
+                    update = service.coordinator_update
+                    if (
+                        update
+                        and update.draining
+                        and await asyncio.to_thread(
+                            update.begin_install, service.transaction
+                        )
+                        and not server.should_exit
+                    ):
+                        event("installing")
+                        server.should_exit = True
+                        await task
+                        return True
                     event("fleet", **await asyncio.to_thread(stats, database))
                 except sqlite3.Error:
                     pass
@@ -138,6 +151,12 @@ def main():
                     ) from exc
         # Bind and validate TLS before opening or migrating a database.
         import server
+        from coordinator.updater import CoordinatorUpdate, installed_app
+
+        if cfg.get("managedUpdates") and (current := installed_app(database)):
+            server.coordinator_update = CoordinatorUpdate(
+                current, cfg.get("updateFailure")
+            )
 
         config = uvicorn.Config(
             server.app,
@@ -153,7 +172,18 @@ def main():
             timeout_graceful_shutdown=5,
             ssl_context_factory=(lambda *_: tls) if tls else None,
         )
-        asyncio.run(run(uvicorn.Server(config), listener, str(database)))
+        if asyncio.run(run(uvicorn.Server(config), listener, str(database), server)):
+            try:
+                server.coordinator_update.install(
+                    database, lambda: fcntl.flock(lock, fcntl.LOCK_UN)
+                )
+            except Exception:  # noqa: BLE001 - report handoff failures to the supervising app
+                event(
+                    "updateFailed",
+                    message="Coordinator update failed. Check free space, app permissions and backups on the Mac.",
+                )
+            else:
+                event("updated")
 
 
 if __name__ == "__main__":

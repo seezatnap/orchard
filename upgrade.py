@@ -57,7 +57,7 @@ def asset_info(data, tag, name):
     return digest[7:], asset["size"]
 
 
-def download(component, release, directory, pin=None):
+def download(component, release, directory, pin=None, *, quiet=False):
     version(release)
     name = FILES[component]
     tag = "v" + release
@@ -82,11 +82,12 @@ def download(component, release, directory, pin=None):
             f.tell() == size and digest.hexdigest() == expected,
             "Corrupt or incomplete download.",
         )
-    print(f"Verified {name} {tag}  {expected}", flush=True)
+    if not quiet:
+        print(f"Verified {name} {tag}  {expected}", flush=True)
     return path
 
 
-def replace(current, new, backup):
+def replace(current, new, backup, *, quiet=False):
     require(not os.path.lexists(backup), f"Backup already exists at {backup}")
     current.rename(backup)
     try:
@@ -94,11 +95,12 @@ def replace(current, new, backup):
     except OSError:
         backup.rename(current)
         raise
-    print(f"Previous installation saved at {backup}", flush=True)
+    if not quiet:
+        print(f"Previous installation saved at {backup}", flush=True)
 
 
-def install_mac(component, release, archive, current, backup):
-    name, identifier = MACS[component]
+def stage_mac(component, release, archive, current):
+    name, _ = MACS[component]
     require(
         sys.platform == "darwin" and platform.machine() == "arm64",
         "Requires Apple silicon.",
@@ -108,7 +110,14 @@ def install_mac(component, release, archive, current, backup):
         ["/usr/bin/ditto", "-xk", archive, archive.parent / "stage"], check=True
     )
     new = archive.parent / "stage" / name
+    verify_mac(component, release, current, new)
+    return new
+
+
+def verify_mac(component, release, current, new):
+    name, identifier = MACS[component]
     for app in (current, new):
+        require(app.name == name and not app.is_symlink(), "Unexpected app path.")
         meta = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         require(meta["CFBundleIdentifier"] == identifier, "Wrong app identifier.")
         installed = meta["CFBundleShortVersionString"]
@@ -119,9 +128,22 @@ def install_mac(component, release, archive, current, backup):
             )
         else:
             require(installed == release, "Unexpected app version.")
+            if component == "coordinator":
+                require(
+                    meta.get("CFBundleExecutable") == "Orchard Coordinator"
+                    and all(
+                        os.access(app / "Contents/MacOS" / exe, os.X_OK)
+                        for exe in ("Orchard Coordinator", "orchard-server")
+                    ),
+                    "Missing coordinator executable.",
+                )
             subprocess.run(
                 ["/usr/bin/codesign", "--verify", "--deep", "--strict", new], check=True
             )
+
+
+def install_mac(component, release, archive, current, backup):
+    new = stage_mac(component, release, archive, current)
     processes = (
         ["Orchard Coordinator", "orchard-server"]
         if component == "coordinator"

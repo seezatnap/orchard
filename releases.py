@@ -7,9 +7,9 @@ import urllib.request
 
 from fastapi import HTTPException
 
-from upgrade import REPO, asset_info, version
+from upgrade import FILES, REPO, asset_info, version
 
-VERSION = "0.6.24"
+VERSION = "0.6.25"
 latest = {}
 INTERVAL = 3600
 
@@ -22,7 +22,13 @@ def check():
     if not re.fullmatch(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", tag):
         raise ValueError("Invalid release tag")
     digest, _ = asset_info(data, tag, "worker.pyz")
-    return {"version": tag[1:], "digest": digest, "checked": time.time()}
+    result = {"version": tag[1:], "digest": digest, "checked": time.time()}
+    try:
+        result["coordinator_digest"], _ = asset_info(data, tag, FILES["coordinator"])
+    except (ValueError, KeyError, TypeError):
+        # A worker-only release can still be offered to workers.
+        pass
+    return result
 
 
 def monitor(stop):
@@ -30,7 +36,7 @@ def monitor(stop):
     while not stop.is_set():
         try:
             latest = check()
-        except Exception:
+        except Exception:  # noqa: BLE001 - keep polling after unexpected provider errors
             # Never delay API startup, job dispatch or heartbeats on GitHub.
             latest = {**latest, "unavailable": True}
         stop.wait(INTERVAL)

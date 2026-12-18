@@ -473,3 +473,44 @@ test("job opens from the table without a fleet fetch and renders before metrics"
   assert.equal(element("reloadJob").hidden,false);
   assert.match(element("detailNote").textContent,/HTTP 500/);
 });
+
+test("coordinator updates require a managed admin and a newer verified asset", async () => {
+  const {context, element} = await tab(new Map());
+  const release = {version:"2.0.0", coordinator_digest:"a".repeat(64)};
+  const fleet = {admin:true, coordinator_version:"1.0.0", coordinator_update:{state:"idle"}, release};
+  const update = element("updateCoordinator"), cancel = element("cancelCoordinator");
+  function render(changes = {}) {
+    vm.runInContext("data = " + JSON.stringify({...fleet, ...changes}), context);
+    context.renderVersion();
+  }
+  for (const changes of [{admin:false}, {coordinator_update:null}, {coordinator_version:"2.0.0"},
+    {release:{...release,unavailable:true}}, {release:{version:"2.0.0"}}]) {
+    render(changes);
+    assert.equal(update.hidden,true);
+  }
+  render();
+  assert.equal(update.hidden,false);
+  assert.match(element("updateTarget").textContent,/v2.0.0/);
+  const calls = [];
+  context.confirm = () => false;
+  context.api = async (path,body,method) => {
+    calls.push([path,body?.version,method]);
+    return {state:"downloading",version:"2.0.0"};
+  };
+  context.refresh = async () => {};
+  await update.onclick();
+  assert.deepEqual(calls,[]);
+  context.confirm = () => true;
+  await Promise.all([update.onclick(),update.onclick()]);
+  assert.deepEqual(calls,[["/coordinator/update","2.0.0","POST"]]);
+  render({coordinator_update:{state:"draining",version:"2.0.0"},jobs:[{state:"stopping"}],pending_uploads:2});
+  assert.equal(cancel.hidden,false);
+  assert.equal(update.hidden,true);
+  assert.match(element("coordinatorProgress").textContent,/1 active · 2 pending uploads/);
+  await cancel.onclick();
+  assert.deepEqual(calls[1],["/coordinator/update",undefined,"DELETE"]);
+  render({coordinator_update:{state:"installing",version:"2.0.0"}});
+  assert.equal(cancel.hidden,true);
+  render({coordinator_version:"2.0.0"});
+  assert.match(element("coordinatorProgress").textContent,/updated to v2.0.0/);
+});

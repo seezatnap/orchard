@@ -35,6 +35,8 @@ import storage
 from diagnostics import diagnose
 
 store = storage.Store(storage.settings())
+# Only the bundled Mac launcher can arrange an app replacement and relaunch.
+coordinator_update = None
 
 
 @asynccontextmanager
@@ -212,8 +214,19 @@ def failure(status, detail, *, code=None, hint=None, field=None):
     )
 
 
+class Restarting(sqlite3.OperationalError):
+    """Defer both background writes and HTTP mutations during the final snapshot."""
+
+
 @app.exception_handler(sqlite3.OperationalError)
 async def database_error(req, exc):
+    if isinstance(exc, Restarting):
+        return failure(
+            503,
+            "Coordinator restarting.",
+            code="coordinator_restarting",
+            hint="Retry after it reconnects.",
+        )
     if getattr(exc, "sqlite_errorname", "").startswith(
         ("SQLITE_BUSY", "SQLITE_LOCKED")
     ):
@@ -522,6 +535,8 @@ def transaction(notify=(), *, inventory=None):
     c.row_factory = sqlite3.Row
     try:
         c.execute("BEGIN IMMEDIATE")
+        if coordinator_update and coordinator_update.installing:
+            raise Restarting()
         now = time.time()
         c.execute(
             """UPDATE jobs SET bundle='',replayable=0,inputs_until=NULL
@@ -692,6 +707,12 @@ def revoke(uid: str, who=admin):
 maintenance = threading.Event()
 
 
+def dispatch_paused():
+    return maintenance.is_set() or bool(
+        coordinator_update and coordinator_update.draining
+    )
+
+
 class Maintenance(Strict):
     drain: bool
 
@@ -703,8 +724,12 @@ def prepare_restart(request: Maintenance, who=admin):
         if request.drain:
             maintenance.set()
         else:
+            if coordinator_update and coordinator_update.draining:
+                raise HTTPException(
+                    409, "Cancel the coordinator update before resuming dispatch."
+                )
             maintenance.clear()
-    return {"draining": maintenance.is_set()}
+    return {"draining": dispatch_paused()}
 
 
 class WorkerDispatch(Strict):
@@ -728,12 +753,29 @@ def worker_dispatch(uid: str, request: WorkerDispatch, who=admin) -> WorkerDispa
     return request
 
 
-class WorkerUpdate(Strict):
+class ReleaseUpdate(Strict):
     version: str = Field(pattern=r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 
+@app.post("/coordinator/update", status_code=202)
+def update_coordinator(request: ReleaseUpdate, who=admin):
+    """Stage the latest stable Mac coordinator, drain work, back up and restart."""
+    if not coordinator_update:
+        raise HTTPException(409, "Use the manual updater for this installation.")
+    return coordinator_update.request(request.version)
+
+
+@app.delete("/coordinator/update")
+def cancel_coordinator_update(who=admin):
+    """Cancel before installation or dismiss a failure. Independent pauses remain in effect."""
+    if not coordinator_update:
+        raise HTTPException(409, "This installation uses manual updates.")
+    coordinator_update.cancel()
+    return {"ok": True}
+
+
 @app.post("/workers/{uid}/update")
-def queue_update(uid: str, request: WorkerUpdate, who=admin):
+def queue_update(uid: str, request: ReleaseUpdate, who=admin):
     """Admin only. Pin the latest stable worker engine after current jobs and uploads finish."""
     with transaction(notify=None) as (c, _):
         return releases.queue(c, uid, request.version)
@@ -1411,7 +1453,7 @@ def describe_queue(c, now, jobs, nodes):
         for n, row in enumerate(c.execute("SELECT id" + DISPATCH_ORDER, (now,)), 1)
     }
     for job in queued:
-        if maintenance.is_set():
+        if dispatch_paused():
             job["waiting"] = "Dispatch paused for coordinator maintenance"
         elif job.get("untrusted") and not can_dispatch_untrusted(c, job["agent"]["id"]):
             job["waiting"] = (
@@ -1549,15 +1591,19 @@ def fleet(
         ]
         if not compact:
             describe_queue(c, now, jobs, nodes)
+        draining = dispatch_paused()
         return {
             "storage": store.summary(c),
             "linux_download": LINUX_BUNDLE.is_file(),
             "coordinator_version": app.version,
-            "draining": maintenance.is_set(),
+            "coordinator_update": coordinator_update.status
+            if coordinator_update
+            else None,
+            "draining": draining,
             "pending_uploads": c.execute(
                 "SELECT count(*) FROM objects WHERE state='pending'"
             ).fetchone()[0]
-            if maintenance.is_set()
+            if draining
             else None,
             "release": releases.latest,
             "worker_trust": True,
@@ -2110,7 +2156,7 @@ def poll(p: Poll, node=worker):
                     )
         hold_update, action = releases.directive(c, node, p, bool(p.active or leased))
         if (
-            not maintenance.is_set()
+            not dispatch_paused()
             and not key["dispatch_paused"]
             and not hold_update
             and not p.paused

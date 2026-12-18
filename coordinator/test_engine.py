@@ -82,6 +82,21 @@ class Engine(unittest.TestCase):
         proc.stdin.close()
         self.assertEqual(proc.wait(12), 0)
 
+    @unittest.skipUnless(
+        ENGINE.parents[2].name == "Orchard Coordinator.app",
+        "Requires installed bundle layout",
+    )
+    def test_managed_updates_capability(self):
+        proc, msg = self.start(managedUpdates=True)
+        self.assertEqual(msg["kind"], "ready", msg)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.config['port']}/fleet",
+            headers={"Authorization": "Bearer " + self.config["admin"]},
+        )
+        with urllib.request.urlopen(req, timeout=3) as res:
+            self.assertEqual(json.load(res)["coordinator_update"], {"state": "idle"})
+        self.stop(proc)
+
     def test_lifecycle(self):
         proc, msg = self.start()
         self.assertEqual(msg["kind"], "ready", msg)

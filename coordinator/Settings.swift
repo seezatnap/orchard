@@ -110,9 +110,11 @@ struct Settings: Codable, Equatable {
     else { return "Use whole positive limits and a file limit of at most 167 GB." }
     return nil
   }
-  func payload(test: Bool) throws -> Data {
+  func payload(test: Bool, updateFailure: String?) throws -> Data {
     var fields: [String: Any] = ["action": test ? "test" : "start", "r2": r2]
     if !test {
+      fields["managedUpdates"] = true
+      fields["updateFailure"] = updateFailure
       fields["database"] = database
       fields["admin"] = admin
       fields["port"] = port

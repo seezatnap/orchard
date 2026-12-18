@@ -65,6 +65,7 @@
           <div class="brand">
             <svg aria-hidden="true"><use href="#mark" /></svg>Orchard
             <a class="version" id="coordinatorVersion" hidden href="https://github.com/seezatnap/orchard/releases/latest" target="_blank" rel="noopener noreferrer"></a>
+            <button id="updateCoordinator" class="primary" hidden>Update<span id="updateTarget"></span></button>
           </div>
           <nav>
             <button id="overview">Fleet</button
@@ -78,6 +79,10 @@
         </div>
       </header>
       <main class="wrap">
+        <div id="coordinatorNotice" role="status" hidden>
+          <span id="coordinatorProgress"></span>
+          <button id="cancelCoordinator" hidden>Cancel update</button>
+        </div>
         <div role="alert" id="error"></div>
         <section id="documentation" hidden aria-label="Documentation"></section>
         <section id="library" hidden>

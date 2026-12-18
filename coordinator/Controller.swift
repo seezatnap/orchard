@@ -37,6 +37,9 @@ import SwiftUI
   private var relaunch = false
   private var quitting = false
   private var verified = false
+  private var installing = false
+  private var updated = false
+  private var updateFailure: String?
   private var engine: URL? { Bundle.main.url(forAuxiliaryExecutable: "orchard-server") }
   var idle: Bool { phase == .idle }
   var running: Bool { phase == .running }
@@ -58,7 +61,9 @@ import SwiftUI
       locked = false
       loaded = true
       failure = nil
-      if settings.autoStart { start() }
+      if settings.autoStart || (saved != nil && CommandLine.arguments.contains("--after-update")) {
+        start()
+      }
     } catch {
       locked = true
       self.error(
@@ -129,7 +134,8 @@ import SwiftUI
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
     do {
-      let data = try settings.payload(test: test)
+      let data = try settings.payload(test: test, updateFailure: updateFailure)
+      updateFailure = nil
       try process.run()
       child = process
       input = config.fileHandleForWriting
@@ -164,6 +170,25 @@ import SwiftUI
     }
   }
   private func receive(_ msg: Message) {
+    // Consume the final handoff even if Stop raced the last server tick.
+    if msg.kind == "installing" {
+      installing = true
+      phase = .stopping
+      let message = "Backing up and installing the coordinator…"
+      note = message
+      record(message)
+      return
+    }
+    if installing && msg.kind == "updated" {
+      updated = true
+      return
+    }
+    if installing && msg.kind == "updateFailed" {
+      updateFailure = msg.message
+      record(msg.message ?? "Update failed.")
+      relaunch = true
+      return
+    }
     guard phase != .stopping else { return }
     switch msg.kind {
     case "ready":
@@ -197,25 +222,29 @@ import SwiftUI
     input = nil
     phase = .idle
     fleet = nil
+    installing = false
     if quitting {
       NSApplication.shared.reply(toApplicationShouldTerminate: true)
+    } else if updated {
+      NSApplication.shared.terminate(nil)
     } else if relaunch {
       relaunch = false
       start()
     }
   }
   func stop(restart: Bool = false) {
-    guard let child else { return }
+    guard let child, !installing else { return }
     relaunch = restart
     phase = .stopping
     note = nil
     try? input?.close()
     input = nil
     DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-      if self?.child === child && child.isRunning { child.terminate() }
+      if self?.child === child && self?.installing == false && child.isRunning { child.terminate() }
     }
   }
   func terminate() -> NSApplication.TerminateReply {
+    guard !installing else { return .terminateCancel }
     guard child != nil else { return .terminateNow }
     if (fleet?.running ?? 0) > 0 {
       let alert = NSAlert()

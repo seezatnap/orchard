@@ -277,16 +277,65 @@ function workerRelease(k, fleet) {
   }
   return html;
 }
+let updateBusy = false, expectedVersion = "";
 function renderVersion() {
   const pill = $("coordinatorVersion"), latest = data.release?.version;
   const available = newer(latest, data.coordinator_version) && !data.release.unavailable;
+  const update = data.coordinator_update;
+  const pending = ["downloading", "draining", "installing"].includes(update?.state);
+  const canUpdate = data.admin && available && update && data.release.coordinator_digest;
   pill.hidden = !data.coordinator_version;
-  pill.textContent = "v" + data.coordinator_version + (available ? " → v" + latest : "");
+  pill.textContent = "v" + data.coordinator_version + (available && !canUpdate ? " → v" + latest : "");
   pill.title = "Coordinator v" + data.coordinator_version +
-    (available ? " · Update available" : data.release?.unavailable ? " · GitHub check unavailable" : " · View releases");
+    (available ? " · " + (canUpdate ? "Update available" : "View release") :
+      data.release?.unavailable ? " · GitHub check unavailable" : " · View releases");
   pill.setAttribute?.("aria-label", pill.title);
   pill.classList.toggle("newer", available);
+  const button = $("updateCoordinator"), cancel = $("cancelCoordinator");
+  button.hidden = !canUpdate || pending;
+  button.disabled = cancel.disabled = updateBusy;
+  $("updateTarget").textContent = latest ? " → v" + latest : "";
+  button.title = "Update the coordinator after jobs and uploads finish";
+  cancel.hidden = !data.admin || !["failed", "downloading", "draining"].includes(update?.state);
+  cancel.textContent = update?.state === "failed" ? "Dismiss" : "Cancel update";
+  const notice = $("coordinatorNotice");
+  notice.classList.toggle("failed", update?.state === "failed");
+  if (pending) expectedVersion = update.version;
+  let message = "";
+  if (update?.state === "downloading") {
+    message = "Downloading and verifying coordinator v" + update.version + " from GitHub…";
+  } else if (update?.state === "draining") {
+    const count = data.jobs.filter(active).length;
+    message = "Coordinator v" + update.version + " verified. Dispatch paused · " + count +
+      " active · " + (data.pending_uploads ?? 0) + " pending uploads. The coordinator will restart when idle.";
+  } else if (update?.state === "installing") {
+    message = "Installing coordinator v" + update.version + ". This dashboard will reconnect automatically.";
+  } else if (update?.state === "failed") {
+    message = "Coordinator update failed. " + update.problem;
+  } else if (expectedVersion && data.coordinator_version === expectedVersion) {
+    message = "Coordinator updated to v" + expectedVersion + ". Fleet reconnected.";
+  }
+  if (!pending) expectedVersion = "";
+  notice.hidden = !message;
+  $("coordinatorProgress").textContent = message;
 }
+async function changeCoordinator(cancel) {
+  if (updateBusy || !data?.admin || !data.coordinator_update) return;
+  const version = data.release?.version;
+  if (!cancel && !confirm("Update the coordinator to v" + version + " from GitHub? After verification, new assignments pause. Running jobs and uploads finish first. Orchard backs up the app and database, restarts, then resumes dispatch. macOS may ask for Keychain access.")) return;
+  updateBusy = true;
+  $("updateCoordinator").disabled = $("cancelCoordinator").disabled = true;
+  try {
+    const result = await api("/coordinator/update", cancel ? undefined : {version}, cancel ? "DELETE" : "POST");
+    if (!cancel) expectedVersion = result.version;
+    await refresh();
+  } finally {
+    updateBusy = false;
+    $("updateCoordinator").disabled = $("cancelCoordinator").disabled = false;
+  }
+}
+$("updateCoordinator").onclick = () => changeCoordinator(false);
+$("cancelCoordinator").onclick = () => changeCoordinator(true);
 $("nodes").onclick = async (e) => {
   if (!data.admin) return;
   const {reserve, update, dispatch, action} = e.target.dataset;
@@ -327,8 +376,10 @@ function render() {
   const canDrain = data.admin && typeof data.draining === "boolean";
   $("reservations").hidden = canDrain;
   $("dispatchControls").hidden = !canDrain;
-  $("maintenance").textContent = data.draining ? "Resume dispatch" : "Drain fleet";
-  $("drainNotice").hidden = !data.draining;
+  const updating = ["draining", "installing"].includes(data.coordinator_update?.state);
+  $("maintenance").disabled = updating;
+  $("maintenance").textContent = updating ? "Updating coordinator" : data.draining ? "Resume dispatch" : "Drain fleet";
+  $("drainNotice").hidden = !data.draining || updating;
   if (data.draining) {
     const running = data.jobs.filter(active).length;
     $("drainNotice").textContent = "Dispatch paused · " + running + " active · " + data.pending_uploads +
@@ -617,7 +668,11 @@ async function refresh(login = false) {
     }
     $("health").textContent = "Disconnected";
     $("health").classList.add("down");
-    if (data) $("error").textContent = e.message;
+    if (data && expectedVersion) {
+      $("coordinatorNotice").hidden = false;
+      $("coordinatorProgress").textContent = "Waiting for coordinator v" + expectedVersion +
+        " to reconnect. If this continues, check the Mac for a Keychain prompt or startup error.";
+    } else if (data) $("error").textContent = e.message;
     else fail(e);
   } finally {
     refreshing = false;

@@ -962,6 +962,26 @@ small.overrun {
   color: #075f3f;
   background: #dcf6e6;
 }
+#updateCoordinator {
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#coordinatorNotice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0;
+  padding: 12px 16px;
+  border-radius: 10px;
+  color: var(--green);
+  background: #e3f3e9;
+}
+#coordinatorProgress { flex: 1 1 260px; }
+#coordinatorNotice.failed { color: #98301a; background: #ffede6; }
+#cancelCoordinator { font-size: 13px; padding: 5px 10px; }
 .workerBuild {
   display: flex;
   align-items: center;
@@ -971,7 +991,7 @@ small.overrun {
   margin-top: 8px;
 }
 .updateState { display:block; margin-top:8px; font-weight:600; }
-@media (max-width: 970px) {
+@media (max-width: 1070px) {
   header .row { height:auto; flex-wrap:wrap; padding:14px 0 8px; }
   header nav { order:3; width:100%; margin:0; flex-wrap:wrap; }
 }
@@ -983,6 +1003,15 @@ small.overrun {
   #health {margin-right:0; font-size:12px;}
 }
 
+@media (max-width: 475px) {
+  #updateTarget { display: none; }
+  header:has(#updateCoordinator:not([hidden])) #health {
+    font-size: 0;
+    margin-right: 0;
+    gap: 0;
+  }
+  header:has(#updateCoordinator:not([hidden])) .brand { gap: 4px; font-size: 18px; }
+}
 #maintenance { font-size:13px; padding:6px 10px; }
 #dispatchControls { position:relative; display:flex; align-items:center; gap:8px; }
 #drainHelp {
