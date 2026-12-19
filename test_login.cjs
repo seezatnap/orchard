@@ -553,6 +553,49 @@ test("coordinator updates require a managed admin and a newer verified asset", a
   assert.match(element("coordinatorProgress").textContent,/updated to v2.0.0/);
 });
 
+test("only administrators can switch Agent and Submitter roles after confirmation", async () => {
+  const {context,element,events} = await tab(new Map());
+  const key = {id:"abc", name:"Test", role:"submit", allow_untrusted:true};
+  const fleet = {admin:true,role_changes:true,keys:[key,{id:"w",name:"GPU",role:"worker",agent_ids:[]}]};
+  context.fleet = fleet;
+  vm.runInContext("data=fleet; refresh=async()=>{}",context);
+  element("modal").open = true;
+  context.keys(false);
+  assert.match(element("body").innerHTML,/data-change-role="abc" data-previous="submit">Change role/);
+  assert.equal(context.roleButton({role:"viewer"}),"");
+  assert.equal(context.roleButton({role:"worker"}),"");
+  fleet.admin = false;
+  assert.equal(context.roleButton(key),"");
+  fleet.admin = true;
+  const badge = {};
+  const button = {dataset:{changeRole:"abc",previous:"submit"},isConnected:true,
+    parentElement:{querySelector:()=>badge},
+    closest(selector){return selector.includes("[data-change-role]") ? this : null;}};
+  const click = () => Promise.all(events["document:click"].map(fn=>fn({target:button})));
+  const calls = [];
+  context.api = async (path,body) => {
+    calls.push([path,body.previous,body.role]);
+    key.role = body.role;
+    return {role:body.role};
+  };
+  let message = "";
+  context.confirm = text => {message=text;return false;};
+  await click();
+  assert.match(message,/to Agent.*only manage.*Untrusted access stays enabled/s);
+  assert.equal(calls.length,0);
+  context.confirm = text => {message=text;return true;};
+  await click();
+  assert.equal(badge.textContent,"agent");
+  fleet.keys[1].agent_ids = ["abc"];
+  await assert.rejects(click(), /Choose agents.*GPU/);
+  fleet.keys[1].agent_ids = [];
+  await click();
+  assert.match(message,/to Submitter.*other agents/s);
+  assert.deepEqual(calls,[["/dashboard/keys/abc/role","submit","agent"],["/dashboard/keys/abc/role","agent","submit"]]);
+  assert.equal(badge.textContent,"submit");
+  key.role = "agent";
+  await assert.rejects(click(), /Reopen Access keys/);
+});
 test("key rotation distinguishes normal revocation and emergency stop",async()=>{
   const {element,context,events}=await tab(new Map());
   vm.runInContext('data={keys:[{id:"abc",role:"agent",name:"build"}]};refresh=()=>{}',context);

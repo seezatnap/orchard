@@ -718,7 +718,7 @@ class Run:
             delay = min(30, delay * 2)
 
 
-WORKER_VERSION = "0.6.27"
+WORKER_VERSION = "0.6.28"
 
 
 def load_engine(request, directory):

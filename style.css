@@ -586,6 +586,9 @@ label > * {
   border-top: 1px solid var(--line);
   padding-top: 12px;
 }
+.key b { flex:1 1 140px; }
+.keyActions { flex:1 0 100%; flex-wrap:wrap; }
+.key button { flex:none; padding:7px 11px; font-size:13px; }
 .check {
   display: flex;
   align-items: center;

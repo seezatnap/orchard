@@ -759,6 +759,41 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
 
+function roleButton(k) {
+  if (!data.admin || !data.role_changes || !["agent", "submit"].includes(k.role)) return "";
+  return '<button data-change-role="' + esc(k.id) + '" data-previous="' + k.role + '">Change role</button>';
+}
+async function changeRole(button) {
+  const {changeRole:id, previous} = button.dataset;
+  const key = data.keys.find(k => k.id === id);
+  if (!data.admin || !data.role_changes || button.disabled) return;
+  if (!key || key.role !== previous || !["submit", "agent"].includes(previous))
+    throw Error("The key changed. Reopen Access keys to review its current role.");
+  const agent = previous === "submit";
+  const reserved = nodes().filter(k => k.agent_ids?.includes(id));
+  if (!agent && reserved.length)
+    throw Error("Remove this agent in Fleet → Choose agents first on " + reserved.map(k => k.name).join(", ") + ".");
+  const next = agent ? "Agent" : "Submitter";
+  const effect = agent ? "It will only manage jobs submitted with this key. It can still read fleet logs and results." :
+    "It will be able to cancel, reprioritize and rerun other agents’ jobs across the fleet.";
+  if (!confirm("Change " + key.name + " (" + id + ") to " + next + "?\n\n" +
+    effect + "\n\nThe key stays the same. Running and queued jobs continue. Untrusted access stays " +
+    (key.allow_untrusted ? "enabled." : "disabled."))) return;
+  button.disabled = true;
+  try {
+    const result = await api("/dashboard/keys/" + id + "/role", {previous, role:agent ? "agent" : "submit"});
+    if (button.isConnected) {
+      const badge = button.parentElement.querySelector(".tag");
+      badge.className = "tag " + result.role;
+      badge.textContent = result.role;
+      button.dataset.previous = result.role;
+      $("issue").textContent = "";
+    }
+    await refresh();
+  } finally {
+    button.disabled = false;
+  }
+}
 function keys(worker) {
   show(
     worker ? "Add worker" : "Access keys",
@@ -785,15 +820,16 @@ function keys(worker) {
                 '<div class="row key"><b>' +
                 esc(k.name) + "<small>" + esc(k.id) + "</small>" +
                 "</b>" +
-                tag(k.role) +
+                tag(k.role) + roleButton(k) +
                 (k.untrusted ? '<small class="overrun">Untrusted</small>' : "") +
+                (["agent", "submit"].includes(k.role) ? '<div class="row keyActions">' : "") +
                 (data.worker_trust && ["submit", "agent"].includes(k.role)
                   ? '<button data-permission="' + k.id + '">' + (k.allow_untrusted ? "Block untrusted" : "Allow untrusted") + "</button>" : "") +
                 (["agent", "submit"].includes(k.role)
                   ? '<button data-stop="yes" data-revoke="' + k.id + '">Revoke &amp; stop</button>' : "") +
                 '<button class="push" data-revoke="' +
                 k.id +
-                '">Revoke</button></div>',
+                '">Revoke</button>' + (["agent", "submit"].includes(k.role) ? "</div>" : "") + "</div>",
             )
             .join("")),
   );
@@ -1465,8 +1501,9 @@ function renderJobFiles(id, files) {
   if (list.innerHTML !== html) list.innerHTML = html;
 }
 document.addEventListener("click", async (e) => {
-  const target = e.target.closest("[data-job],[data-revoke],[data-copy],[data-permission]");
+  const target = e.target.closest("[data-job],[data-revoke],[data-copy],[data-permission],[data-change-role]");
   if (!target) return;
+  if (target.dataset.changeRole) return changeRole(target);
   const { job, revoke, copy, permission } = target.dataset;
   if (permission) {
     const key = data.keys.find(k => k.id === permission);

@@ -14,7 +14,7 @@ from worker import serve
 
 
 class Controls(Coordinator):
-    def choose_agents(self, worker, ids, previous=(), client=None, site="same-origin"):
+    def dashboard_post(self, path, payload, client=None, site="same-origin"):
         headers = {
             "Authorization": "Bearer " + self.admin.key,
             "Sec-Fetch-Site": "same-origin",
@@ -30,11 +30,96 @@ class Controls(Coordinator):
                 "Authorization": "Bearer " + (client or self.admin).key,
             }
         )
-        body = json.dumps({"previous": previous, "agent_ids": ids}).encode()
         with urlopen(
-            Request(self.url + f"/dashboard/workers/{worker}/agents", body, headers)
+            Request(self.url + path, json.dumps(payload).encode(), headers)
         ) as response:
-            self.assertEqual(json.load(response), {"ok": True})
+            return json.load(response)
+
+    def choose_agents(self, worker, ids, previous=(), client=None, site="same-origin"):
+        result = self.dashboard_post(
+            f"/dashboard/workers/{worker}/agents",
+            {"previous": previous, "agent_ids": ids},
+            client,
+            site,
+        )
+        self.assertEqual(result, {"ok": True})
+
+    def test_change_role_preserves_key_and_jobs(self):
+        key = self.user.fleet()["key_id"]
+        path = f"/dashboard/keys/{key}/role"
+        self.admin.call(f"/keys/{key}/untrusted-access", {"allow_untrusted": True})
+        running = self.user.run("true")
+        lease = self.worker.call(
+            "/poll", {"host": "mini", "cpu": 2, "ram": 4, "active": {}}
+        )["job"]["lease"]
+        own = self.user.run("true")
+        other = self.admin.run("true")
+        self.user.priority(other, 1)
+        self.assertEqual(
+            self.dashboard_post(path, {"previous": "submit", "role": "agent"}),
+            {"role": "agent"},
+        )
+        snapshot = self.user.fleet()
+        self.assertEqual(
+            (snapshot["key_id"], snapshot["role"], snapshot["allow_untrusted"]),
+            (key, "agent", True),
+        )
+        self.assertIn(
+            running, self.worker.call("/renew", {"active": {running: lease}})["keep"]
+        )
+        self.worker.call("/finish/" + running, {"lease": lease, "log": "", "code": 0})
+        self.assertEqual(self.user.status(running)["state"], "succeeded")
+        self.user.resize(own, cpu=2)
+        self.user.priority(own, 4)
+        self.rejected(403, self.user.cancel, other)
+        self.rejected(403, self.user.priority, other, 3)
+        self.rejected(403, self.user.resize, other, ram=3)
+        self.admin.cancel(other)
+        self.rejected(403, self.user.retry, other)
+        self.restart()
+        self.assertEqual(self.user.fleet()["role"], "agent")
+        self.user.cancel(own)
+        rerun = self.user.retry(own)
+        self.assertEqual(self.user.status(rerun)["agent"]["id"], key)
+        self.dashboard_post(path, {"previous": "agent", "role": "submit"})
+        self.user.retry(other)
+        self.assertEqual(self.user.fleet()["role"], "submit")
+
+    def test_change_role_admin_and_reservation_guards(self):
+        key = self.user.fleet()["key_id"]
+        path = f"/dashboard/keys/{key}/role"
+        edit = {"previous": "submit", "role": "agent"}
+        self.assertTrue(self.admin.fleet(compact=True)["role_changes"])
+        self.assertFalse(self.user.fleet()["role_changes"])
+        self.rejected(403, self.admin.call, path, edit)
+        self.rejected(403, self.dashboard_post, path, edit, site="cross-site")
+        for client in (
+            self.user,
+            self.issue("agent"),
+            self.issue("viewer"),
+            self.worker,
+        ):
+            self.rejected(403, self.dashboard_post, path, edit, client=client)
+        for role in ("worker", "viewer", "admin", "untrusted_worker"):
+            self.rejected(422, self.dashboard_post, path, dict(edit, role=role))
+        for k in self.admin.fleet()["keys"]:
+            if k["role"] in ("worker", "viewer"):
+                self.rejected(
+                    404, self.dashboard_post, f"/dashboard/keys/{k['id']}/role", edit
+                )
+        self.dashboard_post(path, edit)
+        self.rejected(409, self.dashboard_post, path, edit)
+        worker = self.admin.fleet()["keys"][0]["id"]
+        self.choose_agents(worker, [key])
+        promote = {"previous": "agent", "role": "submit"}
+        self.rejected(409, self.dashboard_post, path, promote)
+        self.assertEqual(self.user.fleet()["role"], "agent")
+        self.user.run("true", target=worker)
+        self.choose_agents(worker, [], [key])
+        self.dashboard_post(path, promote)
+        self.rejected(422, self.choose_agents, worker, [key])
+        self.admin.call("/keys/" + key, method="DELETE")
+        self.rejected(404, self.dashboard_post, path, edit)
 
     def test_dashboard_agent_settings(self):
         node = self.admin.fleet()["keys"][0]

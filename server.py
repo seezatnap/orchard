@@ -928,15 +928,57 @@ class WorkerAgents(Strict):
     agent_ids: list[str]
 
 
-@app.post("/dashboard/workers/{uid}/agents", include_in_schema=False)
-def set_worker_agents(uid: str, change: WorkerAgents, req: Request, who=admin):
+def dashboard_admin(req: Request, who=admin):
     if (
         not dashboard_request(req)
         or req.cookies.get("orchard_dashboard") != dashboard_marker
     ):
-        raise HTTPException(
-            403, "Open Fleet in the admin dashboard and refresh before choosing agents."
-        )
+        raise HTTPException(403, "Refresh the admin dashboard before making changes.")
+
+
+class ChangeRole(Strict):
+    previous: Literal["submit", "agent"]
+    role: Literal["submit", "agent"]
+
+
+@app.post(
+    "/dashboard/keys/{uid}/role",
+    include_in_schema=False,
+    dependencies=[Depends(dashboard_admin)],
+)
+def change_key_role(uid: str, change: ChangeRole):
+    """Change permissions for the same identity, preserving job attribution."""
+    with transaction(notify=None) as (c, _):
+        row = c.execute(
+            "SELECT role FROM keys WHERE id=? AND role IN ('submit','agent')", (uid,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Choose an active Agent or Submitter key.")
+        if row["role"] != change.previous:
+            raise HTTPException(
+                409,
+                "The role changed. Reopen Access keys and review it before continuing.",
+            )
+        if (
+            change.role == "submit"
+            and c.execute(
+                "SELECT 1 FROM worker_agents WHERE agent=?", (uid,)
+            ).fetchone()
+        ):
+            raise HTTPException(
+                409,
+                "This agent has reserved workers. Remove it from their selections in Fleet → Choose agents first.",
+            )
+        c.execute("UPDATE keys SET role=? WHERE id=?", (change.role, uid))
+    return {"role": change.role}
+
+
+@app.post(
+    "/dashboard/workers/{uid}/agents",
+    include_in_schema=False,
+    dependencies=[Depends(dashboard_admin)],
+)
+def set_worker_agents(uid: str, change: WorkerAgents):
     with transaction(notify=None) as (c, _):
         if not c.execute(
             "SELECT 1 FROM keys WHERE id=? AND role IN ('worker','untrusted_worker')",
@@ -1504,6 +1546,8 @@ def retry(uid: str, opts: Retry, who=user):
             raise HTTPException(
                 409, "Inputs expired during validation. Upload the project again."
             )
+        # Validation can outlast a Submitter → Agent change. Recheck under the enqueue lock.
+        check_owner(c, uid, who)
         return enqueue(c, now, spec, r["bundle"], who, uid)
 
 
@@ -1831,6 +1875,7 @@ def fleet(
             else None,
             "release": releases.latest,
             "worker_trust": True,
+            "role_changes": who == "admin",
             "allow_untrusted": can_dispatch_untrusted(c, who),
             "keys": keys,
             "jobs": jobs,

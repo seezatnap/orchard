@@ -25,6 +25,15 @@ The coordinator schedules jobs and serves the dashboard. The separate Orchard ap
 
 Sign in with the admin key from **Copy key** in the coordinator app. In the dashboard, choose **Access keys** to issue a viewer, agent or submitter key. For a worker key, use **Fleet → Add worker**. Copy the new key when it appears. The coordinator stores a digest of issued keys and cannot display them again.
 
+## Change a key role
+
+On coordinator 0.6.28 or later, sign in as administrator, open **Access keys**, find the key by name and ID, and select **Change role**. Confirm the new role. Only Agent and Submitter keys can switch. The secret, key ID, history and untrusted dispatch permission stay the same. Clients keep using the same credentials.
+
+- **Submitter → Agent** limits control to jobs submitted with this key, including earlier jobs. The key can still read fleet logs and results. You can now select it in **Fleet → Choose agents**.
+- **Agent → Submitter** grants control over other users’ jobs. First remove the key from any worker reservations. Select another agent or choose **All agents** if you want to reopen the worker.
+
+Running jobs and queued work continue. Historical job records keep the role at submission. If several clients share the same key, the change affects all of them and they still share job ownership.
+
 ## Choose which agents can use a worker
 
 Open **Fleet → Choose agents** as administrator. Leave **All agents** selected for normal scheduling or reserve this worker for [specific Agent keys](COORDINATOR.md#reserve-a-worker-for-agents). Reservations govern which jobs can start on the worker. Fleet readers retain their existing access to logs, details and results.
