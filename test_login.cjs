@@ -505,6 +505,45 @@ test("job opens from the table without a fleet fetch and renders before metrics"
   assert.match(element("detailNote").textContent,/HTTP 500/);
 });
 
+test("admin release checks show progress, failure, recovery and available updates without installing", async () => {
+  const {context, element} = await tab(new Map());
+  const button = element("checkUpdates"), feedback = element("releaseFeedback");
+  const fleet = {coordinator_version:"1.0.0", coordinator_update:{state:"idle"}, release:{}};
+  context.fleet = fleet;
+  vm.runInContext("data=fleet;refresh=async()=>{}",context);
+  context.renderVersion();
+  assert.equal(button.hidden,true);
+  fleet.admin = true;
+  context.renderVersion();
+  assert.equal(button.hidden,false);
+  let done;
+  const calls=[];
+  context.api = path => { calls.push(path); return new Promise(resolve=>{done=resolve;}); };
+  const first=button.onclick();
+  await button.onclick();
+  assert.equal(button.disabled,true);
+  assert.match(feedback.textContent,/Checking GitHub/);
+  done({unavailable:true,problem:"Check certificates.",version:"2.0.0"});
+  await first;
+  assert.equal(button.disabled,false);
+  assert.match(feedback.textContent,/Check certificates/);
+  assert.equal(element("updateCoordinator").hidden,true);
+  const again=button.onclick();
+  done({version:"1.0.0",checked:1234});
+  await again;
+  assert.match(feedback.textContent,/up to date.*Checked/);
+  const last=button.onclick();
+  done({version:"2.0.0",checked:1244,coordinator_digest:"a".repeat(64)});
+  await last;
+  assert.match(feedback.textContent,/v2.0.0 is available/);
+  assert.equal(element("updateCoordinator").hidden,false);
+  assert.deepEqual(calls,Array(3).fill("/releases/check"));
+  fleet.coordinator_update.state = "draining";
+  fleet.jobs = [];
+  context.renderVersion();
+  assert.equal(button.hidden,true);
+  assert.equal(feedback.hidden,true);
+});
 test("coordinator updates require a managed admin and a newer verified asset", async () => {
   const {context, element} = await tab(new Map());
   const release = {version:"2.0.0", coordinator_digest:"a".repeat(64)};

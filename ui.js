@@ -330,11 +330,58 @@ function workerRelease(k, fleet) {
   return html;
 }
 let updateBusy = false, expectedVersion = "";
+let checkingRelease = false, showReleaseResult = false, releaseError = "";
+function renderReleaseCheck(pending, available) {
+  const check = $("checkUpdates"), feedback = $("releaseFeedback");
+  const release = data.release || {};
+  const busy = checkingRelease || release.checking;
+  if (releaseError && release.checked && release.checked > releaseError.checked) releaseError = "";
+  check.hidden = !data.admin || pending;
+  check.disabled = !!busy;
+  $("checkLabel").textContent = busy ? "Checking…" : "Check for updates";
+  check.title = "Check for updates" + (release.checked ? " · Last verified " + date(release.checked) : "");
+  let message = "";
+  if (data.admin && !pending) {
+    if (busy) message = "Checking GitHub for updates…";
+    else if (releaseError) message = releaseError.message;
+    else if (release.unavailable) message = "Update check failed. " +
+      (release.problem || "Check the coordinator’s connection to GitHub.") +
+      (release.checked ? " Last verified " + date(release.checked) + "." : "");
+    else if (showReleaseResult && release.version) {
+      const version = "v" + release.version;
+      message = available ? "Orchard " + version + " is available." :
+        "Coordinator is up to date. Latest stable release is " + version + ".";
+      if (available && (!release.coordinator_digest || !data.coordinator_update))
+        message += " Open the version link for manual installation.";
+      if (release.checked) message += " Checked " + date(release.checked) + ".";
+    }
+  }
+  feedback.classList.toggle("failed", !!(!busy && (releaseError || release.unavailable)));
+  feedback.textContent = message;
+  feedback.hidden = !message;
+}
+$("checkUpdates").onclick = async () => {
+  if (!data?.admin || checkingRelease || $("checkUpdates").disabled || $("checkUpdates").hidden) return;
+  checkingRelease = showReleaseResult = true;
+  releaseError = "";
+  renderVersion();
+  try {
+    const result = await api("/releases/check", {});
+    data.release = result;
+  } catch (error) {
+    releaseError = {message:"Could not check for updates. " + error.message, checked:data.release?.checked || 0};
+  } finally {
+    checkingRelease = false;
+    renderVersion();
+  }
+  await refresh();
+};
 function renderVersion() {
   const pill = $("coordinatorVersion"), latest = data.release?.version;
   const available = newer(latest, data.coordinator_version) && !data.release.unavailable;
   const update = data.coordinator_update;
   const pending = ["downloading", "draining", "installing"].includes(update?.state);
+  renderReleaseCheck(pending, available);
   const canUpdate = data.admin && available && update && data.release.coordinator_digest;
   pill.hidden = !data.coordinator_version;
   pill.textContent = "v" + data.coordinator_version + (available && !canUpdate ? " → v" + latest : "");
@@ -345,7 +392,8 @@ function renderVersion() {
   pill.classList.toggle("newer", available);
   const button = $("updateCoordinator"), cancel = $("cancelCoordinator");
   button.hidden = !canUpdate || pending;
-  button.disabled = cancel.disabled = updateBusy;
+  button.disabled = updateBusy || checkingRelease || !!data.release?.checking;
+  cancel.disabled = updateBusy;
   $("updateTarget").textContent = latest ? " → v" + latest : "";
   button.title = "Restart the coordinator while protected jobs keep running";
   cancel.hidden = !data.admin || !["failed", "downloading", "draining"].includes(update?.state);

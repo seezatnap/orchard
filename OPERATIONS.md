@@ -1,4 +1,4 @@
-# Orchard 0.6.28
+# Orchard 0.6.29
 
 A small, self-hosted job queue for macOS and Linux workers you control. Submit a directory and a Bash command via Python, CLI, JSON API or browser. Each native worker runs the command directly on the host, so Swift, Metal, MLX, PyTorch MPS, C++ and native CPU tooling can use the hardware. Install dependencies on each eligible machine or bootstrap them in your command. There is no container image builder.
 
@@ -46,7 +46,7 @@ See the [Mac coordinator guide](COORDINATOR.md) for setup, moving an existing da
 
 For a managed Mac coordinator on 0.6.27 or later, [Update in the dashboard](COORDINATOR.md#update-the-coordinator) preserves protected jobs. Existing 0.6.24 and newer workers can stay connected. Update their engines individually to 0.6.27 for input download recovery. The 0.6.25 and 0.6.26 dashboard updater requires an idle fleet. If currently on 0.6.26, you can instead use the [one-time live upgrade](#one-time-live-upgrade-from-0626). From 0.6.25 or earlier, finish jobs and uploads first because those leases lack a recorded result backend.
 
-Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.28 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
+Use the [release page](https://github.com/seezatnap/orchard/releases) and a reviewed copy of upgrade.py from the source checkout. Run only the command for this machine. Replace 0.6.29 with the desired release. Omit --apply to download only. The updater checks each asset against GitHub's reported SHA-256. Use --sha256 with a separately trusted digest to pin a specific build.
 
 You can stage Mac updates with --apply during an active run. The updater waits for you to quit the app and never terminates it. Keep the terminal open. For a rolling worker upgrade, drain one worker at a time while the others take new jobs. A job pinned to a draining worker waits for that worker to return.
 
@@ -58,11 +58,25 @@ For the first upgrade to 0.6.24, plan an idle cutover. Older assignments still u
 4. Confirm a new heartbeat in Fleet after each change. For a failed update, drain or stop the affected component before restoring its .before-VERSION copy. Check database compatibility before reverting a coordinator.
 
 ```bash
-python3 upgrade.py coordinator 0.6.28 --apply
-python3 upgrade.py mac 0.6.28 --apply
-sudo python3 -I upgrade.py linux 0.6.28 --apply
-python3 upgrade.py agent 0.6.28 --apply
+python3 upgrade.py coordinator 0.6.29 --apply
+python3 upgrade.py mac 0.6.29 --apply
+sudo python3 -I upgrade.py linux 0.6.29 --apply
+python3 upgrade.py agent 0.6.29 --apply
 ```
+
+### Recover Mac release checks
+
+Some 0.6.27 and 0.6.28 Mac packages cannot find the trusted certificates needed to contact GitHub. If the version pill says **GitHub check unavailable**, a browser reload cannot fix discovery. Use the [0.6.29 release](https://github.com/seezatnap/orchard/releases/tag/v0.6.29) once on the coordinator Mac.
+
+1. Download the release’s `upgrade.py` and verify its SHA-256 against the release. In the dashboard, cancel any pending upgrade, pause new submissions and choose **Drain fleet**. Leave workers running. Check the active database path under **Storage** in the coordinator app.
+2. Run this from the download directory using the actual database path. Add `--path` with the installed app path if needed.
+
+```sh
+python3 upgrade.py coordinator 0.6.29 --apply \
+  --live-database "$HOME/Library/Application Support/Orchard Coordinator/orchard.db"
+```
+
+3. If the helper reports blockers, keep the coordinator running until they clear and retry. Only when it prints **Staged**, quit just Orchard Coordinator normally. Keep the terminal and workers open. The helper rechecks leases under lock, backs up the app and SQLite database, then relaunches the coordinator. Watch for a Keychain prompt. Verify the same jobs and attempt numbers, then select **Check for updates**. The fleet pause clears at restart. If unsure about running work, wait for jobs and uploads to finish before replacing the app.
 
 ### One-time live upgrade from 0.6.26
 

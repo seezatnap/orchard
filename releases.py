@@ -2,21 +2,25 @@
 
 import json
 import re
+import ssl
+import threading
 import time
-import urllib.request
+import urllib.error
 
 from fastapi import HTTPException
 
-from upgrade import FILES, REPO, asset_info, version
+from upgrade import FILES, REPO, asset_info, github_open, version
 
-VERSION = "0.6.28"
+VERSION = "0.6.29"
 latest = {}
 INTERVAL = 3600
+RETRY_INTERVAL = 300
+_check_lock = threading.Lock()
 
 
 def check():
     url = f"https://api.github.com/repos/{REPO}/releases/latest"
-    with urllib.request.urlopen(url, timeout=10) as response:
+    with github_open(url, timeout=10) as response:
         data = json.loads(response.read(1024 * 1024))
     tag = data["tag_name"]
     if not re.fullmatch(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", tag):
@@ -31,15 +35,48 @@ def check():
     return result
 
 
-def monitor(stop):
+def check_problem(exc):
+    # No provider responses, local paths or proxy details in Fleet.
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "GitHub certificate verification failed. Check the coordinator clock and trusted certificates."
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (403, 429):
+            return "GitHub denied or rate-limited the request. Try again later."
+        return f"GitHub returned HTTP {exc.code}. Try again later."
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "Could not verify the latest GitHub release metadata. Check the published assets."
+    return "GitHub could not be reached. Check the coordinator’s internet connection."
+
+
+def refresh():
+    """Share a single in-flight GitHub check across the timer and admin tabs."""
     global latest
-    while not stop.is_set():
+    if not _check_lock.acquire(blocking=False):
+        return {**latest, "checking": True}
+    try:
+        previous = latest
+        latest = {**previous, "checking": True}
         try:
             latest = check()
-        except Exception:  # noqa: BLE001 - keep polling after unexpected provider errors
-            # Never delay API startup, job dispatch or heartbeats on GitHub.
-            latest = {**latest, "unavailable": True}
-        stop.wait(INTERVAL)
+        except Exception as exc:  # noqa: BLE001 - keep polling after unexpected provider errors
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            latest = {
+                **previous,
+                "unavailable": True,
+                "problem": check_problem(exc),
+                "failed_at": time.time(),
+            }
+        return latest
+    finally:
+        _check_lock.release()
+
+
+def monitor(stop):
+    while not stop.is_set():
+        result = refresh()
+        stop.wait(RETRY_INTERVAL if result.get("unavailable") else INTERVAL)
 
 
 def queue(c, uid, target):

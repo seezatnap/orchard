@@ -862,6 +862,12 @@ class CoordinatorRelease(ReleaseUpdate):
     mode: Literal["live", "idle"] = "live"
 
 
+@app.post("/releases/check")
+def check_release(who=admin):
+    """Check GitHub now without installing, draining or taking a database lock."""
+    return releases.refresh()
+
+
 @app.post("/coordinator/update", status_code=202)
 def update_coordinator(request: CoordinatorRelease, who=admin):
     """Stage the latest Mac release. Live mode preserves recoverable work. Idle mode waits for all work."""

@@ -65,6 +65,10 @@
           <div class="brand">
             <svg aria-hidden="true"><use href="#mark" /></svg>Orchard
             <a class="version" id="coordinatorVersion" hidden href="https://github.com/seezatnap/orchard/releases/latest" target="_blank" rel="noopener noreferrer"></a>
+            <button id="checkUpdates" hidden title="Check for updates" aria-label="Check for updates">
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M20 15a8.5 8.5 0 0 1-14 3l-3-4"/></svg>
+              <span id="checkLabel">Check for updates</span>
+            </button>
             <button id="updateCoordinator" class="primary" hidden>Update<span id="updateTarget"></span></button>
           </div>
           <nav>
@@ -79,6 +83,7 @@
         </div>
       </header>
       <main class="wrap">
+        <div id="releaseFeedback" role="status" hidden></div>
         <div id="coordinatorNotice" role="status" hidden>
           <span id="coordinatorProgress"></span>
           <button id="cancelCoordinator" hidden>Cancel update</button>

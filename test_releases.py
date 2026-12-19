@@ -1,9 +1,11 @@
 import plistlib
-from contextlib import closing
 import sqlite3
+import ssl
 import threading
 import unittest
+import urllib.error
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,20 +18,20 @@ from test_orchard import Coordinator
 
 class Fleet(Coordinator):
     def test_maintenance_preserves_running_work(self):
-        p = dict(host="test", cpu=4, ram=4, active={})
+        p = {"host": "test", "cpu": 4, "ram": 4, "active": {}}
         first = self.user.run("true")
         job = self.worker.call("/poll", p)["job"]
         self.rejected(403, self.user.call, "/maintenance", {"drain": True})
         self.admin.call("/maintenance", {"drain": True})
         second = self.user.run("true")
         reply = self.worker.call(
-            "/poll", dict(p, active={first: dict(lease=job["lease"], log="busy")})
+            "/poll", dict(p, active={first: {"lease": job["lease"], "log": "busy"}})
         )
         self.assertIn(first, reply["keep"])
         self.assertIsNone(reply["job"])
         self.assertIn("maintenance", self.user.status(second)["waiting"])
         self.worker.call(
-            "/finish/" + first, dict(code=0, lease=job["lease"], log="done")
+            "/finish/" + first, {"code": 0, "lease": job["lease"], "log": "done"}
         )
         self.assertEqual(self.user.fleet()["pending_uploads"], 0)
         self.assertIsNone(self.worker.call("/poll", p)["job"])
@@ -116,7 +118,41 @@ class ReleaseChecks(unittest.TestCase):
         ):
             releases.monitor(stop)
             self.assertEqual(releases.latest, {"version": "1.2.3"})
-            self.assertEqual(stop.wait.call_args_list, [unittest.mock.call(3600)] * 2)
+            self.assertEqual(
+                stop.wait.call_args_list,
+                [unittest.mock.call(300), unittest.mock.call(3600)],
+            )
+
+    def test_concurrent_and_failed_checks(self):
+        good = {"version": "1.2.3", "digest": "a" * 64, "checked": 10}
+        with (
+            patch.object(releases, "latest", good),
+            patch.object(releases, "check") as provider,
+        ):
+
+            def busy():
+                self.assertTrue(releases.refresh()["checking"])
+                self.assertTrue(releases.latest["checking"])
+                self.assertEqual(releases.latest["version"], good["version"])
+                raise urllib.error.URLError(
+                    ssl.SSLCertVerificationError("private detail")
+                )
+
+            provider.side_effect = busy
+            result = releases.refresh()
+            provider.assert_called_once()
+            self.assertTrue(result["unavailable"])
+            self.assertEqual(result["checked"], 10)
+            self.assertIn("certificate", result["problem"])
+            self.assertNotIn("private detail", str(result))
+            self.assertNotIn("checking", result)
+            provider.side_effect = None
+            provider.return_value = dict(good, version="1.2.4")
+            self.assertEqual(releases.refresh(), provider.return_value)
+            self.assertNotIn("problem", releases.latest)
+            self.assertFalse(releases.latest.get("unavailable"))
+        with urllib.error.HTTPError("", 403, "", {}, None) as error:
+            self.assertIn("rate-limited", releases.check_problem(error))
 
     def test_switch_and_report(self):
         stop = threading.Event()

@@ -70,12 +70,12 @@ Jobs are sensitive by default. An [untrusted worker](ACCESS.md#untrusted-workers
 
 **Worker reservations** · In the admin dashboard, choose **Fleet → Choose agents** on a worker. Leave it open to all agents or [reserve it for selected Agent keys](COORDINATOR.md#reserve-a-worker-for-agents). Running jobs continue.
 
-**From Fleet** · Version pills show the coordinator and worker engines. Orchard checks GitHub hourly. On [Mac coordinators](COORDINATOR.md#update-the-coordinator) running 0.6.27 or later, **Update** backs up and restarts the coordinator while protected jobs keep running. Choose **Queue update** to switch a worker after jobs and uploads finish. Use **Spin down** on one machine to keep it online without taking new jobs, or **Drain fleet** to pause assignments across the fleet. See [first upgrade options](OPERATIONS.md#upgrade-from-an-earlier-release) for earlier versions.
+**From Fleet** · Version pills show the coordinator and worker engines. Orchard checks GitHub hourly. Admins can also choose **Check for updates** beside the version without pausing jobs. On [Mac coordinators](COORDINATOR.md#update-the-coordinator) running 0.6.27 or later, **Update** backs up and restarts the coordinator while protected jobs keep running. Choose **Queue update** to switch a worker after jobs and uploads finish. Use **Spin down** on one machine to keep it online without taking new jobs, or **Drain fleet** to pause assignments across the fleet. See [first upgrade options](OPERATIONS.md#upgrade-from-an-earlier-release) for earlier versions.
 
 **From a terminal** · Pick a [release](https://github.com/seezatnap/orchard/releases) and use the [updater](upgrade.py) from a reviewed checkout. Without `--apply` it downloads and verifies a single asset in the current directory. Workers need no GitHub credentials.
 
 ```bash
-python3 upgrade.py agent 0.6.28
+python3 upgrade.py agent 0.6.29
 ```
 
 For an existing installation, [follow the upgrade checklist](OPERATIONS.md#upgrade-from-an-earlier-release). Upgrade the coordinator first, then drain and upgrade one worker at a time. Keep the previous apps and a database backup until you’ve confirmed the fleet is online.

@@ -9,6 +9,7 @@ import platform
 import plistlib
 import re
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -59,12 +60,25 @@ def asset_info(data, tag, name):
     return digest[7:], asset["size"]
 
 
+def github_open(url, timeout):
+    # Frozen macOS builds can inherit an OpenSSL trust path that only
+    # exists on the build host. Keep certificate and hostname checks on.
+    context = None
+    if sys.platform == "darwin" and not (
+        os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")
+    ):
+        context = ssl.create_default_context()
+        if not context.get_ca_certs() and Path("/etc/ssl/cert.pem").is_file():
+            context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return urllib.request.urlopen(url, timeout=timeout, context=context)
+
+
 def download(component, release, directory, pin=None, *, quiet=False):
     version(release)
     name = FILES[component]
     tag = "v" + release
     api = f"https://api.github.com/repos/{REPO}/releases/tags/{tag}"
-    with urllib.request.urlopen(api, timeout=30) as r:
+    with github_open(api, timeout=30) as r:
         expected, size = asset_info(json.load(r), tag, name)
     require(
         not pin or expected == pin.lower(), "Release differs from the pinned checksum."
@@ -72,7 +86,7 @@ def download(component, release, directory, pin=None, *, quiet=False):
     path = directory / name
     url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
     digest = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=90) as r, path.open("xb") as f:
+    with github_open(url, timeout=90) as r, path.open("xb") as f:
         require(r.geturl().startswith("https://"), "Insecure download redirect.")
         while chunk := r.read(1024**2):
             require(
@@ -248,14 +262,19 @@ def preflight(database):
 
 
 def bootstrap_mac(current, new, backup, release, database):
-    """One-time bridge for the 0.6.26 Mac app whose dashboard requires idle."""
+    """One-time bridge for Mac coordinators with an idle-only or unavailable updater."""
     import fcntl
 
     database = database.expanduser().resolve(strict=True)
     installed = plistlib.loads((current / "Contents/Info.plist").read_bytes())
     require(
-        installed["CFBundleShortVersionString"] == "0.6.26" and release == "0.6.27",
-        "Live bootstrap requires 0.6.26 → 0.6.27. For later upgrades use Fleet.",
+        (installed["CFBundleShortVersionString"], release)
+        in {
+            ("0.6.26", "0.6.27"),
+            ("0.6.27", "0.6.29"),
+            ("0.6.28", "0.6.29"),
+        },
+        "Live bootstrap supports 0.6.26 → 0.6.27 or 0.6.27/0.6.28 → 0.6.29. Otherwise use Fleet.",
     )
     require(
         database.is_file() and current.resolve() not in database.parents,
@@ -406,7 +425,7 @@ def main():
     parser.add_argument(
         "--live-database",
         type=Path,
-        help="One-time 0.6.26 Mac coordinator upgrade. Enable Drain fleet first and provide its active SQLite path.",
+        help="One-time Mac coordinator upgrade for 0.6.26–0.6.28. Enable Drain fleet first and provide its active SQLite path.",
     )
     args = parser.parse_args()
     require(

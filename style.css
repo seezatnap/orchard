@@ -965,13 +965,28 @@ small.overrun {
   color: #075f3f;
   background: #dcf6e6;
 }
+#checkUpdates {
+  display:inline-flex; align-items:center; gap:5px; color:var(--green);
+  background:#fff; font-size:12px; letter-spacing:normal; padding:5px 9px;
+}
+#checkUpdates svg { width:15px; height:15px; }
+#checkUpdates:hover { background:#edf6f0; }
+#checkUpdates:disabled svg { animation:releaseCheck 1.2s linear infinite; }
+@keyframes releaseCheck { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce) { #checkUpdates:disabled svg { animation:none; } }
+.brand:has(#updateCoordinator:not([hidden])) #checkLabel { display:none; }
+@media (max-width:1150px) {
+  #checkLabel { display:none; }
+  #checkUpdates { padding:5px; }
+}
 #updateCoordinator {
   padding: 5px 10px;
   border-radius: 999px;
   font-size: 12px;
   white-space: nowrap;
 }
-#coordinatorNotice {
+#releaseFeedback { font-size:13px; }
+#releaseFeedback, #coordinatorNotice {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -983,7 +998,7 @@ small.overrun {
   background: #e3f3e9;
 }
 #coordinatorProgress { flex: 1 1 260px; }
-#coordinatorNotice.failed { color: #98301a; background: #ffede6; }
+#releaseFeedback.failed, #coordinatorNotice.failed { color: #98301a; background: #ffede6; }
 #cancelCoordinator { font-size: 13px; padding: 5px 10px; }
 .workerBuild {
   display: flex;

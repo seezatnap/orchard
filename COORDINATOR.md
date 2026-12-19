@@ -4,7 +4,11 @@
 
 In 0.6.20, the pill next to Orchard shows the running coordinator. Each machine shows its last reported worker engine. A blank report means an older worker or a pending first heartbeat. These versions come from workers, so they cannot prove what an untrusted host is running.
 
-The coordinator checks [GitHub Releases](https://github.com/seezatnap/orchard/releases) at startup and hourly over HTTPS. Only public release metadata is requested. No keys, job data or fleet identifiers are sent. The pill links to Releases and shows a newer stable version when available. Network failures leave dispatch running. For terminal and Docker deployments set ORCHARD_CHECK_UPDATES=0 to skip discovery.
+The coordinator checks [GitHub Releases](https://github.com/seezatnap/orchard/releases) at startup and hourly over HTTPS. Only public release metadata is requested. No keys, job data or fleet identifiers are sent. The pill links to Releases and shows a newer stable version when available. Network failures leave dispatch running. For terminal and Docker deployments set ORCHARD_CHECK_UPDATES=0 to skip automatic discovery.
+
+On 0.6.29 and later, sign in as admin and choose **Check for updates** beside the version. On small screens or when an update is available, use the circular arrow. The result shows the latest stable version and check time, or explains why discovery failed. Checking never installs anything. Automatic discovery retries failures after five minutes. Choose **Update** separately to install.
+
+If a Mac on 0.6.27 or 0.6.28 shows **GitHub check unavailable**, use the [one-time recovery steps](OPERATIONS.md#recover-mac-release-checks) to install 0.6.29.
 
 **Update a worker** · Install 0.6.20 or newer once on each machine. When a newer compatible release is available, administrators can choose **Queue update** in Fleet. The coordinator holds new assignments for that machine, renews running leases and waits for jobs and uploads to finish. Other machines keep working. A queued or draining request can be cancelled. Once installation starts, wait for a fresh version report. If verification fails, check connectivity to GitHub and retry. Clear the failure to resume the old worker.
 

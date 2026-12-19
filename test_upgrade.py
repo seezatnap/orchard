@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import os
+import ssl
 import tempfile
 import unittest
 import zipfile
@@ -47,6 +49,26 @@ class Upgrade(unittest.TestCase):
             directory = self.root / "staged"
             directory.mkdir(exist_ok=True)
             return upgrade.download("linux", "1.2.3", directory, pin)
+
+    def test_macos_missing_build_machine_trust_store(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("upgrade.sys.platform", "darwin"),
+            patch("upgrade.ssl.create_default_context", return_value=ctx),
+            patch("urllib.request.urlopen") as open_url,
+            patch.object(ctx, "load_verify_locations") as load,
+            patch.object(Path, "is_file", return_value=True),
+        ):
+            upgrade.github_open("https://api.github.com/", 10)
+            load.assert_called_once_with(cafile="/etc/ssl/cert.pem")
+            self.assertIs(open_url.call_args.kwargs["context"], ctx)
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            os.environ["SSL_CERT_FILE"] = "custom.pem"
+            upgrade.github_open("https://github.com/", 30)
+            self.assertIsNone(open_url.call_args.kwargs["context"])
+            load.assert_called_once()
 
     def test_verified_download(self):
         self.assertEqual(self.fetch(self.data, self.digest).read_bytes(), self.data)

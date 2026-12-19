@@ -152,6 +152,21 @@ class Managed(Coordinator):
                 "deleting",
             )
 
+    def test_manual_check_never_installs(self):
+        for client in (
+            self.worker,
+            self.user,
+            self.issue("viewer"),
+            self.issue("agent"),
+        ):
+            self.rejected(403, client.call, "/releases/check", {})
+        result = self.admin.call("/releases/check", {})
+        self.assertEqual(result["version"], "8.0.0")
+        fleet = self.admin.fleet(compact=True)
+        self.assertEqual(fleet["release"], result)
+        self.assertFalse(fleet["draining"])
+        self.assertEqual(fleet["coordinator_update"]["state"], "idle")
+
     def test_live_cutover(self):
         import threading
         import zipfile
